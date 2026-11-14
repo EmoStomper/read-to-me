@@ -53,6 +53,16 @@ done
 sed "s|@BIN@|$BIN|" "$REPO/integrations/desktop/read-aloud.desktop.in" > "$HOME/.local/share/applications/read-aloud.desktop"
 update-desktop-database -q "$HOME/.local/share/applications" 2>/dev/null || true
 
+# Read Aloud is an "Open With" option, never the double-click default. For any file type
+# where it ended up as the default (no default was set before), hand it to another app.
+MIMES=$(sed -n 's/^MimeType=//p' "$HOME/.local/share/applications/read-aloud.desktop" | tr ';' ' ')
+for m in $MIMES; do
+  [ "$(xdg-mime query default "$m" 2>/dev/null)" = read-aloud.desktop ] || continue
+  alt=$(cat /usr/share/applications/mimeinfo.cache "$HOME/.local/share/applications/mimeinfo.cache" 2>/dev/null |
+        sed -n "s|^${m}=||p" | tr ';' '\n' | grep -v -e '^$' -e '^read-aloud.desktop$' | head -n1)
+  if [ -n "$alt" ]; then xdg-mime default "$alt" "$m"; say "Kept $alt as the default for $m"; fi
+done
+
 # --- Omarchy integration (opt-in) ----------------------------------------------------------
 if [[ "${1:-}" == "--omarchy" ]]; then
   H="$HOME/.config/hypr"; ts=$(date +%s)
