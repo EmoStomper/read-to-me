@@ -25,6 +25,8 @@ STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "read-aloud" / "config.toml"
 PIDFILE, SOCK, SESSION, SELFILE = RUN / "pid", RUN / "mpv.sock", RUN / "session.json", RUN / "selection.json"
 POSITIONS = STATE / "positions.json"
+PENDING = RUN / "pending.json"                           # a jump that is still loading: {"gen", "idx", "paused"}
+GEN = RUN / "gen"                                        # bumped by every jump/stop; stale loaders give up
 REPLAY = RUN / "replay.json"                             # last text read, so the player can seek/resume after Stop
 RATE = 24000
 DEFAULTS = {"voice": "af_heart", "speed": 1.0, "threads": 3, "announce_author": True, "skip_code": True,
@@ -559,21 +561,85 @@ def skip(direction):
         mpv_cmd("set_property", "time-pos", starts[target])
 
 
+class start_lock:
+    """Serialises starting/stopping readers so a Stop can't slip between a jump's check and its start."""
+    def __enter__(self):
+        RUN.mkdir(parents=True, exist_ok=True)
+        self.f = open(RUN / "start.lock", "w"); fcntl.flock(self.f, fcntl.LOCK_EX); return self
+    def __exit__(self, *_):
+        fcntl.flock(self.f, fcntl.LOCK_UN); self.f.close()
+
+
+def read_gen():
+    try:
+        return int(GEN.read_text())
+    except (FileNotFoundError, ValueError):
+        return 0
+
+
+def bump_gen():
+    RUN.mkdir(parents=True, exist_ok=True)
+    with open(RUN / "gen.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        g = read_gen() + 1
+        GEN.write_text(str(g))
+    return g
+
+
+def pending():
+    try:
+        p = json.loads(PENDING.read_text())
+        return p if p.get("gen") == read_gen() and time.time() - p.get("time", 0) < 60 else None
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+
+
+def clear_pending(gen=None):
+    p = pending()
+    if p is None or gen is None or p.get("gen") == gen:
+        PENDING.unlink(missing_ok=True)
+
+
+def stop_all():
+    """Stop: cancel any jump still loading, then stop the reader."""
+    bump_gen(); PENDING.unlink(missing_ok=True)
+    with start_lock():
+        stop_existing()
+
+
+def toggle_pause():
+    p = pending()
+    if p and not p.get("started"):                       # still loading: remember it for when audio starts
+        p["paused"] = not p.get("paused"); PENDING.write_text(json.dumps(p)); return
+    if not is_playing():
+        notify("Not reading anything."); return
+    mpv_cmd("cycle", "pause")
+    if p:                                                # loading, mpv already up: keep the player's view in step
+        p["paused"] = bool(mpv_cmd("get_property", "pause")); PENDING.write_text(json.dumps(p))
+
+
 def seek(n, cfg):
-    """Go to sentence n: instant if that audio is already made, otherwise restart speech from there."""
+    """Go to sentence n: instant if that audio is already made, otherwise restart speech from there.
+    The newest jump always wins: older ones still loading are dropped."""
     try:
         rp = json.loads(REPLAY.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         notify("Nothing to go back to."); return
     chunks = [tuple(c) for c in rp["chunks"]]
     n = max(0, min(len(chunks) - 1, n))
-    sess, paused = session(), False
+    prev = pending()
+    gen = bump_gen()
+    sess = session()
     if is_playing() and sess.get("key") == rp["key"]:
         i, starts = n - sess.get("first", 0), sess.get("starts", [])
-        if 0 <= i < len(starts):
+        if 0 <= i < len(starts) and not prev:
+            PENDING.unlink(missing_ok=True)
             mpv_cmd("set_property", "time-pos", starts[i]); return
-        paused = bool(mpv_cmd("get_property", "pause"))
-    speak(rp["title"], chunks, rp["key"], cfg, start=n, paused=paused)
+        paused = prev["paused"] if prev and not prev.get("started") else bool(mpv_cmd("get_property", "pause"))
+    else:
+        paused = prev["paused"] if prev else False
+    PENDING.write_text(json.dumps({"gen": gen, "idx": n, "paused": paused, "time": time.time()}))
+    speak(rp["title"], chunks, rp["key"], cfg, start=n, gen=gen)
 
 
 def resume(cfg):
@@ -617,7 +683,7 @@ def lang_for(voice):
     return "en-gb" if voice[:1] == "b" else "en-us"
 
 
-def speak(title, chunks, key, cfg, restart=False, start=None, paused=False):
+def speak(title, chunks, key, cfg, restart=False, start=None, gen=None):
     import numpy as np
     first = start or 0
     if start is None and cfg["resume"] and not restart and key:
@@ -625,17 +691,19 @@ def speak(title, chunks, key, cfg, restart=False, start=None, paused=False):
         if saved and 0 < saved.get("chunk", 0) < len(chunks) - 1:
             first = saved["chunk"]
             notify(f"Resuming at {100 * first // len(chunks)}%  (Super+Alt+R → Restart to start over)")
-    RUN.mkdir(parents=True, exist_ok=True)
-    lock = open(RUN / "start.lock", "w")
-    fcntl.flock(lock, fcntl.LOCK_EX)                     # one reader at a time, even if seeks pile up
-    stop_existing()
-    try:
-        os.setpgrp()
-    except PermissionError:                              # already a group/session leader (launched by the player)
-        pass
-    os.nice(5)
-    PIDFILE.write_text(str(os.getpgrp()))
-    fcntl.flock(lock, fcntl.LOCK_UN); lock.close()
+    if gen is None:                                      # a fresh reading cancels any jump still loading
+        bump_gen(); PENDING.unlink(missing_ok=True)
+    with start_lock():                                   # one reader at a time
+        if gen is not None and read_gen() != gen:
+            return                                       # a newer jump or a Stop came in while we waited
+        stop_existing()
+        try:
+            os.setpgrp()
+        except PermissionError:                          # already a group/session leader (launched by the player)
+            pass
+        os.nice(5)
+        PIDFILE.write_text(str(os.getpgrp()))
+    paused = bool((pending() or {}).get("paused")) if gen is not None else False
     try:
         speed = float((STATE / "speed").read_text())
     except (FileNotFoundError, ValueError):
@@ -654,7 +722,11 @@ def speak(title, chunks, key, cfg, restart=False, start=None, paused=False):
                             f"--demuxer-rawaudio-rate={RATE}", "--demuxer-rawaudio-channels=1",
                             "--cache=yes", "--demuxer-seekable-cache=yes", "--demuxer-max-back-bytes=512MiB",
                             *os.environ.get("READ_ALOUD_MPV_ARGS", "").split(), "-"], stdin=subprocess.PIPE)
-    sess = {"title": title, "key": key, "first": first, "total": len(chunks), "starts": []}
+    if gen is not None and (p := pending()) and p.get("gen") == gen:
+        if bool(p.get("paused")) != paused:              # pause pressed in the last instant: follow it
+            time.sleep(0.2); mpv_cmd("set_property", "pause", bool(p.get("paused")))
+        p["started"] = True; PENDING.write_text(json.dumps(p))
+    sess = {"title": title, "key": key, "first": first, "total": len(chunks), "starts": [], "loading": True}
     (RUN / "chunks.json").write_text(json.dumps([c for c, _ in chunks]))
     REPLAY.write_text(json.dumps({"title": title, "key": key, "chunks": chunks}))
     SESSION.write_text(json.dumps(sess))
@@ -683,8 +755,10 @@ def speak(title, chunks, key, cfg, restart=False, start=None, paused=False):
     t = 0.0
     try:
         while (buf := q.get()) is not None:
-            sess["starts"].append(round(t, 3))
+            sess["starts"].append(round(t, 3)); sess["loading"] = False
             SESSION.write_text(json.dumps(sess))
+            if len(sess["starts"]) == 1 and gen is not None:
+                clear_pending(gen)
             t += len(buf) / RATE
             mpv.stdin.write(buf.tobytes()); mpv.stdin.flush()
         mpv.stdin.close(); mpv.wait()
@@ -727,9 +801,9 @@ def main():
     if a.player:
         open_player(); return
     if a.stop:
-        stop_existing(); return
+        stop_all(); return
     if a.pause:
-        mpv_cmd("cycle", "pause") if is_playing() else notify("Not reading anything."); return
+        toggle_pause(); return
     if a.faster or a.slower:
         set_speed(0.1 if a.faster else -0.1) if is_playing() else notify("Not reading anything."); return
     if a.back or a.forward:
@@ -759,7 +833,7 @@ def main():
         if a.context or a.toggle or a.auto:
             src = context_source(cfg)
             if src is None:
-                mpv_cmd("cycle", "pause"); return
+                toggle_pause(); return
             sources = src if isinstance(src, list) else [src]
         elif a.selection or a.clipboard:
             sources = [sh("wl-paste", "--no-newline", *(["--primary"] if a.selection else [])).strip()]

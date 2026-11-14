@@ -143,6 +143,7 @@ class Player(Gtk.ApplicationWindow):
         super().__init__(application=app, title="Read Aloud")
         self.auto, self.idle_ticks, self.state = auto, 0, None
         self.idx, self.total, self.drag_x, self.hold_until, self.hold_idx = 0, 1, None, 0, 0
+        self.load_paused, self.pulse = False, 0
         self.chunks, self.chunks_mtime, self.theme_mtime = [], 0, 0
         self.set_decorated(False)
         self.set_default_size(440, 176); self.set_resizable(False)
@@ -307,6 +308,11 @@ class Player(Gtk.ApplicationWindow):
 
     # ---------- actions ----------
     def act(self, key, args):
+        if key == "stop":
+            self.hold_until = 0                          # stop means stop, even mid-load
+        if self.state == "loading" and key == "play":    # show the pause right away; it applies when audio starts
+            self.load_paused = not self.load_paused
+            self.btns["play"].set_child(self.play_icons["play" if self.load_paused else "pause"])
         if self.state != "stopped":
             cli(*args); return
         # stopped: the buttons pick up where you left off instead of doing nothing
@@ -317,7 +323,13 @@ class Player(Gtk.ApplicationWindow):
             self.jump(max(0, min(self.total - 1, target)))
 
     def jump(self, idx):
-        self.hold_idx, self.hold_until = idx, time.monotonic() + 6   # keep showing it while speech restarts
+        try:                                             # already-made audio: instant, no loading state
+            sess = json.loads((RUN / "session.json").read_text())
+            buffered = playing() and 0 <= idx - sess.get("first", 0) < len(sess.get("starts", []))
+        except (OSError, ValueError):
+            buffered = False
+        if not buffered:
+            self.hold_idx, self.hold_until = idx, time.monotonic() + 2   # until the reader writes pending.json
         cli("--seek", str(idx))
 
     def scrub_target(self, x):
@@ -350,6 +362,25 @@ class Player(Gtk.ApplicationWindow):
             self.meta.set_label(f"→ {pct}%")
         elif meta:
             self.meta.set_label(meta.format(pct=pct))
+
+    def pending(self):
+        try:
+            p = json.loads((RUN / "pending.json").read_text())
+            if p.get("gen") == int((RUN / "gen").read_text()) and time.time() - p.get("time", 0) < 60:
+                return p
+        except (OSError, ValueError):
+            pass
+        return None
+
+    def show_loading(self, idx, paused, title=None):
+        self.stack.set_visible_child_name("reading")
+        if self.state != "loading":
+            self.set_paused(True); self.state = "loading"
+        self.load_paused = paused
+        self.btns["play"].set_child(self.play_icons["play" if paused else "pause"])
+        if title is not None:
+            self.title.set_label(title or "Reading")
+        self.show(idx, meta="LOADING · PAUSED" if paused else "LOADING · {pct}%")
 
     def stopped_session(self):
         """Something stopped part-way recently: (title, chunk) so the player can offer to continue."""
@@ -409,7 +440,11 @@ class Player(Gtk.ApplicationWindow):
         self.btns["play"].set_child(self.play_icons["play" if paused else "pause"])
 
     def animate(self):
-        if self.state == "reading":
+        if self.state == "loading":                      # a slow sweep: working, not speaking yet
+            self.pulse = (self.pulse + 1) % len(self.bars)
+            for n, bar in enumerate(self.bars):
+                bar.set_size_request(2, 10 if n == self.pulse else 3)
+        elif self.state == "reading":
             for bar in self.bars:
                 bar.set_size_request(2, random.choice((4, 6, 8, 10, 12, 14)))
         return True
@@ -419,10 +454,13 @@ class Player(Gtk.ApplicationWindow):
         self.load_chunks()
         if self.drag_x is not None:                      # don't fight the user's drag
             return True
-        holding = time.monotonic() < self.hold_until
+        pend = self.pending()
+        if pend or time.monotonic() < self.hold_until:   # a jump is loading: say so, at the spot you picked
+            self.idle_ticks = 0
+            self.show_loading(pend["idx"] if pend else self.hold_idx,
+                              bool(pend.get("paused")) if pend else self.load_paused)
+            return True
         if not playing():
-            if holding:                                  # speech is restarting at the new spot
-                self.show(self.hold_idx, meta="{pct}% · starting…"); return True
             stopped = self.stopped_session()
             if stopped and self.chunks:
                 title, self.idx = stopped
@@ -455,9 +493,8 @@ class Player(Gtk.ApplicationWindow):
         self.total = sess.get("total") or 1
         i = max((j for j, s in enumerate(starts) if pos is not None and s <= pos + 0.05), default=0)
         self.idx = first + i
-        if holding and pos is None:                      # new reader is up but no audio yet
-            self.show(self.hold_idx, meta="{pct}% · starting…"); return True
-        self.hold_until = 0
+        if sess.get("loading") or pos is None:           # starting up: model loading / first sentence
+            self.show_loading(self.idx, paused, sess.get("title")); return True
         self.stack.set_visible_child_name("reading")
         new_state = "paused" if paused else "reading"
         if new_state != self.state:
