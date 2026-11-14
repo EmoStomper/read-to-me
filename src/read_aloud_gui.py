@@ -313,6 +313,8 @@ class Player(Gtk.ApplicationWindow):
         if self.state == "loading" and key == "play":    # show the pause right away; it applies when audio starts
             self.load_paused = not self.load_paused
             self.btns["play"].set_child(self.play_icons["play" if self.load_paused else "pause"])
+        if self.state == "loading" and key in ("back", "fwd"):   # step from the spot that's loading
+            self.jump(max(0, min(self.total - 1, self.idx + (1 if key == "fwd" else -1)))); return
         if self.state != "stopped":
             cli(*args); return
         # stopped: the buttons pick up where you left off instead of doing nothing
@@ -337,7 +339,7 @@ class Player(Gtk.ApplicationWindow):
         return max(0, min(self.total - 1, int(x / width * self.total)))
 
     def scrub_to(self, x):
-        if self.state not in ("reading", "paused", "stopped"):
+        if self.state not in ("reading", "paused", "stopped", "loading"):
             return
         self.drag_x = x
         self.scrub.add_css_class("dragging")
@@ -376,7 +378,7 @@ class Player(Gtk.ApplicationWindow):
         self.stack.set_visible_child_name("reading")
         if self.state != "loading":
             self.set_paused(True); self.state = "loading"
-        self.load_paused = paused
+        self.load_paused, self.idx = paused, idx
         self.btns["play"].set_child(self.play_icons["play" if paused else "pause"])
         if title is not None:
             self.title.set_label(title or "Reading")
