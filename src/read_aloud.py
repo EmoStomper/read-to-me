@@ -26,6 +26,7 @@ CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "rea
 PIDFILE, SOCK, SESSION, SELFILE = RUN / "pid", RUN / "mpv.sock", RUN / "session.json", RUN / "selection.json"
 POSITIONS = STATE / "positions.json"
 PENDING = RUN / "pending.json"                           # a jump that is still loading: {"gen", "idx", "paused"}
+READERS = RUN / "readers"                                # one file per live reader's process group
 GEN = RUN / "gen"                                        # bumped by every jump/stop; stale loaders give up
 REPLAY = RUN / "replay.json"                             # last text read, so the player can seek/resume after Stop
 RATE = 24000
@@ -507,35 +508,59 @@ def load_positions():
         return {}
 
 
-def cleanup_own():
-    """Remove runtime files only if they still belong to this process group (a newer reader may own them)."""
+def group_alive(pg):
     try:
-        if int(PIDFILE.read_text()) != os.getpgrp():
+        os.killpg(pg, 0); return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def cleanup_own():
+    """Unregister this reader; remove the shared runtime files only if they're still ours."""
+    me = os.getpgrp()
+    (READERS / str(me)).unlink(missing_ok=True)
+    try:
+        if int(PIDFILE.read_text()) != me:
             return
     except (FileNotFoundError, ValueError):
-        pass
+        return                                           # not ours to clean (a newer reader may be starting)
     for f in (PIDFILE, SOCK, SESSION):
         f.unlink(missing_ok=True)
 
 
 def stop_existing(save=True):
-    if not is_playing():
-        PIDFILE.unlink(missing_ok=True)
-        return False
-    if save:
-        save_position()
+    """Stop every other reader that is still alive: the current one and any that were just starting."""
+    me = os.getpgrp()
+    groups = set()
     try:
-        pg = int(PIDFILE.read_text())
-        os.killpg(pg, signal.SIGTERM)
-        for _ in range(40):                              # wait up to 2 s for the old reader to exit
-            time.sleep(0.05)
-            os.killpg(pg, 0)
-    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        groups.add(int(PIDFILE.read_text()))
+    except (FileNotFoundError, ValueError):
         pass
+    if READERS.is_dir():
+        groups |= {int(f.name) for f in READERS.iterdir() if f.name.isdigit()}
+    groups.discard(me)
+    alive = [g for g in groups if group_alive(g)]
+    if alive and save and is_playing():
+        save_position()
+    for g in alive:
+        try:
+            os.killpg(g, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    deadline = time.time() + 2
+    while time.time() < deadline and any(group_alive(g) for g in alive):
+        time.sleep(0.05)
+    for g in alive:                                      # didn't exit in time: force it
+        if group_alive(g):
+            try:
+                os.killpg(g, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    for g in groups:
+        (READERS / str(g)).unlink(missing_ok=True)
     for f in (PIDFILE, SOCK, SESSION):
         f.unlink(missing_ok=True)
-    return True
-
+    return bool(alive)
 
 
 def set_speed(delta):
@@ -703,6 +728,7 @@ def speak(title, chunks, key, cfg, restart=False, start=None, gen=None):
             pass
         os.nice(5)
         PIDFILE.write_text(str(os.getpgrp()))
+        READERS.mkdir(parents=True, exist_ok=True); (READERS / str(os.getpgrp())).touch()
     paused = bool((pending() or {}).get("paused")) if gen is not None else False
     try:
         speed = float((STATE / "speed").read_text())
