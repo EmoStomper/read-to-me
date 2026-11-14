@@ -1,21 +1,24 @@
 #!/usr/bin/python
 """Read Aloud player: a small floating window that shows the sentence being spoken, progress and
 controls. Styled from the current Omarchy theme (colors.toml) and follows theme changes live.
-Drop a file or link on it, or paste with Ctrl+V. Move it with Super + drag. Closing it doesn't stop reading.
+Click or drag the progress line to jump anywhere (also after Stop). Drop a file or link on it, or paste
+with Ctrl+V. Move it with Super + drag. Closing it doesn't stop reading.
 
   read-aloud-gui          open (stays open)
   read-aloud-gui --auto   opened by read-aloud: closes itself a few seconds after reading ends
 """
-import json, os, random, socket, subprocess, sys, tomllib
+import json, os, random, socket, subprocess, sys, time, tomllib
 from pathlib import Path
 
 import gi
-gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk", "4.0"); gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
 RUN = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "read-aloud"
 CLI = str(Path.home() / ".local/bin/read-aloud")
 APP_ID = "io.github.emostomper.ReadAloud"
+POSITIONS = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "read-aloud/positions.json"
+STOPPED_FOR = 2 * 3600        # offer to resume something stopped within the last 2 hours
 THEME = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omarchy/current/theme"
 FALLBACK = {"background": "#0E2A2E", "foreground": "#EAF6EF", "accent": "#FFB86B",
             "lighter_background": "#1B4247", "dark_foreground": "#7FA8A0"}
@@ -59,6 +62,9 @@ def css_for(c):
     .ra-sentence.paused {{ color: {rgba(fg, .62)}; }}
     .ra-track {{ background: {c.get("lighter_background", FALLBACK["lighter_background"])}; min-height: 2px; }}
     .ra-fill {{ background: {ac}; min-height: 2px; }}
+    .ra-scrub:hover .ra-track, .ra-scrub.dragging .ra-track {{ min-height: 4px; }}
+    .ra-scrub:hover .ra-fill, .ra-scrub.dragging .ra-fill {{ min-height: 4px; }}
+
     .ra-fill.paused {{ background: {muted}; }}
     .ra-bar {{ background: {ac}; min-width: 2px; }}
     .ra-bar.paused {{ background: {muted}; }}
@@ -123,6 +129,7 @@ class Player(Gtk.ApplicationWindow):
     def __init__(self, app, auto):
         super().__init__(application=app, title="Read Aloud")
         self.auto, self.idle_ticks, self.state = auto, 0, None
+        self.idx, self.total, self.drag_x, self.hold_until, self.hold_idx = 0, 1, None, 0, 0
         self.chunks, self.chunks_mtime, self.theme_mtime = [], 0, 0
         self.set_decorated(False)
         self.set_default_size(440, 176); self.set_resizable(False)
@@ -151,7 +158,7 @@ class Player(Gtk.ApplicationWindow):
     def build(self):
         c = theme_colors()
         # reading / paused
-        r = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=9,
+        r = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
                     margin_top=11, margin_bottom=11, margin_start=13, margin_end=13)
         top = Gtk.Box(spacing=10)
         self.wave = Gtk.Box(spacing=2, valign=Gtk.Align.END, height_request=14, width_request=18)
@@ -166,9 +173,19 @@ class Player(Gtk.ApplicationWindow):
         self.sentence = Gtk.Label(xalign=0, yalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, lines=3,
                                   ellipsize=Pango.EllipsizeMode.END, vexpand=True, css_classes=["ra-sentence"])
         self.sentence.set_max_width_chars(48)
-        track = Gtk.Box(css_classes=["ra-track"])
+        # progress line inside a 14 px tall hit area so it's easy to grab; click or drag to jump
+        track = Gtk.Box(css_classes=["ra-track"], valign=Gtk.Align.CENTER, hexpand=True)
         self.fill = Gtk.Box(css_classes=["ra-fill"]); track.append(self.fill)
         self.track = track
+        scrub = Gtk.Box(css_classes=["ra-scrub"], height_request=14, tooltip_text="Click or drag to jump")
+        scrub.append(track)
+        scrub.set_cursor(Gdk.Cursor.new_from_name("pointer"))
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", lambda g, x, y: self.scrub_to(x))
+        drag.connect("drag-update", lambda g, dx, dy: self.scrub_to(g.get_start_point()[1] + dx))
+        drag.connect("drag-end", lambda g, dx, dy: self.scrub_done())
+        scrub.add_controller(drag)
+        self.scrub = scrub
         ctl = Gtk.Box(spacing=6)
         self.btns = {}
         def b(key, tip, args, label=None, ic=None, extra=()):
@@ -178,7 +195,7 @@ class Player(Gtk.ApplicationWindow):
             btn.update_property([Gtk.AccessibleProperty.LABEL], [tip])
             if label:
                 btn.set_label(label)
-            btn.connect("clicked", lambda *_: cli(*args))
+            btn.connect("clicked", lambda *_: self.act(key, args))
             self.btns[key] = btn; ctl.append(btn); return btn
         b("slower", "Slower", ["--slower"], label="−")
         b("back", "Back a sentence", ["--back"])
@@ -187,7 +204,7 @@ class Player(Gtk.ApplicationWindow):
         b("faster", "Faster", ["--faster"], label="+")
         ctl.append(Gtk.Box(hexpand=True))
         stop = b("stop", "Stop (Super+Shift+R)", ["--stop"], extra=["ra-stop"])
-        for w in (top, self.sentence, track, ctl):
+        for w in (top, self.sentence, scrub, ctl):
             r.append(w)
         self.stack.add_named(r, "reading")
 
@@ -236,6 +253,63 @@ class Player(Gtk.ApplicationWindow):
             self.css.load_from_string(css_for(c))
             self.set_icons(c)
 
+    # ---------- actions ----------
+    def act(self, key, args):
+        if self.state != "stopped":
+            cli(*args); return
+        # stopped: the buttons pick up where you left off instead of doing nothing
+        if key == "stop":                                # second Stop dismisses it
+            (RUN / "replay.json").unlink(missing_ok=True); self.tick(); return
+        target = {"play": self.idx, "back": self.idx - 1, "fwd": self.idx + 1}.get(key)
+        if target is not None:
+            self.jump(max(0, min(self.total - 1, target)))
+
+    def jump(self, idx):
+        self.hold_idx, self.hold_until = idx, time.monotonic() + 6   # keep showing it while speech restarts
+        cli("--seek", str(idx))
+
+    def scrub_target(self, x):
+        width = self.track.get_width() or 1
+        return max(0, min(self.total - 1, int(x / width * self.total)))
+
+    def scrub_to(self, x):
+        if self.state not in ("reading", "paused", "stopped"):
+            return
+        self.drag_x = x
+        self.scrub.add_css_class("dragging")
+        i = self.scrub_target(x)
+        self.show(i, preview=True)
+
+    def scrub_done(self):
+        if self.drag_x is None:
+            return
+        i = self.scrub_target(self.drag_x)
+        self.drag_x = None
+        self.scrub.remove_css_class("dragging")
+        self.jump(i)
+        self.show(i)
+
+    def show(self, idx, preview=False, meta=None):
+        self.sentence.set_label(self.chunks[idx] if idx < len(self.chunks) else "…")
+        pct = min(100, 100 * idx // max(1, self.total))
+        width = self.track.get_width() or 410
+        self.fill.set_size_request(max(1, int(width * idx / max(1, self.total))), -1)
+        if preview:
+            self.meta.set_label(f"→ {pct}%")
+        elif meta:
+            self.meta.set_label(meta.format(pct=pct))
+
+    def stopped_session(self):
+        """Something stopped part-way recently: (title, chunk) so the player can offer to continue."""
+        try:
+            rp = json.loads((RUN / "replay.json").read_text())
+            saved = json.loads(POSITIONS.read_text()).get(rp["key"])
+        except (OSError, ValueError, KeyError):
+            return None
+        if not saved or time.time() - saved.get("time", 0) > STOPPED_FOR:
+            return None
+        return rp.get("title"), saved.get("chunk", 0)
+
     # ---------- events ----------
     def on_drop(self, _t, value, *_):
         self.drop.remove_css_class("dropping")
@@ -249,14 +323,15 @@ class Player(Gtk.ApplicationWindow):
 
     def on_key(self, _c, keyval, _code, state):
         k = Gdk.keyval_name(keyval)
-        acts = {"space": "--pause", "Left": "--back", "Right": "--forward", "plus": "--faster",
-                "equal": "--faster", "KP_Add": "--faster", "minus": "--slower", "KP_Subtract": "--slower"}
+        acts = {"space": "play", "Left": "back", "Right": "fwd", "plus": "faster",
+                "equal": "faster", "KP_Add": "faster", "minus": "slower", "KP_Subtract": "slower"}
+        flags = {"play": "--pause", "back": "--back", "fwd": "--forward", "faster": "--faster", "slower": "--slower"}
         if k == "Escape":
             self.close()
         elif k == "v" and state & Gdk.ModifierType.CONTROL_MASK:
             cli("--clipboard")
         elif k in acts:
-            cli(acts[k])
+            self.act(acts[k], [flags[acts[k]]])
         else:
             return False
         return True
@@ -271,6 +346,8 @@ class Player(Gtk.ApplicationWindow):
             self.chunks = []
 
     def set_paused(self, paused):
+        for b in self.bars:
+            b.set_size_request(2, 2) if paused else None
         for w in [self.meta, self.sentence, self.fill, *self.bars]:
             (w.add_css_class if paused else w.remove_css_class)("paused")
         self.btns["play"].set_child(self.play_icons["play" if paused else "pause"])
@@ -283,40 +360,57 @@ class Player(Gtk.ApplicationWindow):
 
     def tick(self):
         self.apply_theme()
+        self.load_chunks()
+        if self.drag_x is not None:                      # don't fight the user's drag
+            return True
+        holding = time.monotonic() < self.hold_until
         if not playing():
+            if holding:                                  # speech is restarting at the new spot
+                self.show(self.hold_idx, meta="{pct}% · starting…"); return True
+            stopped = self.stopped_session()
+            if stopped and self.chunks:
+                title, self.idx = stopped
+                self.total = len(self.chunks)
+                self.stack.set_visible_child_name("reading")
+                if self.state != "stopped":
+                    self.set_paused(True); self.state = "stopped"
+                self.title.set_label(title or "Reading")
+                self.show(self.idx, meta="STOPPED · {pct}%")
+                self.idle_ticks += 1
+                if self.auto and self.idle_ticks > 240:  # stopped: stay ~1 min so you can pick it back up
+                    self.close()
+                return True
             if self.state != "idle":
-                self.stack.set_visible_child_name("idle"); self.state = "idle"
-                self.idle_title.set_label("Finished" if self.chunks else "Not reading")
+                self.stack.set_visible_child_name("idle")
+                self.idle_title.set_label("Finished" if self.state in ("reading", "paused") else "Not reading")
+                self.state = "idle"
             self.idle_ticks += 1
-            if self.auto and self.idle_ticks > 24:          # ~6 s after reading ends
+            if self.auto and self.idle_ticks > 24:      # ~6 s after reading ends
                 self.close()
             return True
         self.idle_ticks = 0
-        self.load_chunks()
         try:
             sess = json.loads((RUN / "session.json").read_text())
         except (FileNotFoundError, json.JSONDecodeError):
             return True
         pos, paused = ipc("get_property", "time-pos"), bool(ipc("get_property", "pause"))
         speed = ipc("get_property", "speed") or 1.0
-        starts, first, total = sess.get("starts", []), sess.get("first", 0), sess.get("total") or 1
+        starts, first = sess.get("starts", []), sess.get("first", 0)
+        self.total = sess.get("total") or 1
         i = max((j for j, s in enumerate(starts) if pos is not None and s <= pos + 0.05), default=0)
-        idx = first + i
+        self.idx = first + i
+        if holding and pos is None:                      # new reader is up but no audio yet
+            self.show(self.hold_idx, meta="{pct}% · starting…"); return True
+        self.hold_until = 0
         self.stack.set_visible_child_name("reading")
         new_state = "paused" if paused else "reading"
         if new_state != self.state:
             self.set_paused(paused)
-            if paused:
-                for bar in self.bars:
-                    bar.set_size_request(2, 2)
             self.state = new_state
         self.title.set_label(sess.get("title") or "Reading")
-        self.sentence.set_label(self.chunks[idx] if idx < len(self.chunks) else "…")
-        pct = min(100, 100 * idx // total)
-        width = self.track.get_width() or 410
-        self.fill.set_size_request(max(1, int(width * pct / 100)), 2)
-        left = sum(len(c) for c in self.chunks[idx:]) / 15 / 60 / speed
-        self.meta.set_label(f"PAUSED · {pct}%" if paused else f"{pct}% · {max(1, round(left))} min · {speed:.1f}×")
+        left = sum(len(c) for c in self.chunks[self.idx:]) / 15 / 60 / speed
+        self.show(self.idx, meta="PAUSED · {pct}%" if paused
+                  else "{pct}% · " + f"{max(1, round(left))} min · {speed:.1f}×")
         return True
 
 

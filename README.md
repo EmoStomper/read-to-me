@@ -29,6 +29,7 @@ PDFs are read in column order with running headers, footers and page numbers rem
 | **Super + Shift + R** | Stop (remembers where you were) |
 | **Super + Alt + R** | Menu: pause, back/forward a sentence, faster/slower, restart, voice, show player |
 | Media play/pause key | Pause / resume (MPRIS) |
+| Click or drag the player's progress line | Jump anywhere — also works after Stop, to get back where you were |
 
 Long articles and books resume where you stopped; *Restart* in the menu starts over.
 

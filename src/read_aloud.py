@@ -10,10 +10,11 @@
   read-aloud --out talk.wav SRC              save to .wav/.flac instead of playing
 Controls while reading:
   --pause  --stop  --faster  --slower  --back  --forward  --status  --restart (ignore saved position)
+  --seek N (go to sentence N)  --resume (continue the last thing read, even after --stop)
   --player                                   open the floating player window (read-aloud-gui)
 Options: --voice af_heart (see --voices), --speed 1.0. Config: ~/.config/read-aloud/config.toml
 """
-import argparse, hashlib, json, os, queue, re, signal, socket, subprocess, sys, threading, time
+import argparse, fcntl, hashlib, json, os, queue, re, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
 
 HOME = Path(os.environ.get("READ_ALOUD_HOME", Path.home() / ".local/share/read-aloud"))
@@ -24,6 +25,7 @@ STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "read-aloud" / "config.toml"
 PIDFILE, SOCK, SESSION, SELFILE = RUN / "pid", RUN / "mpv.sock", RUN / "session.json", RUN / "selection.json"
 POSITIONS = STATE / "positions.json"
+REPLAY = RUN / "replay.json"                             # last text read, so the player can seek/resume after Stop
 RATE = 24000
 DEFAULTS = {"voice": "af_heart", "speed": 1.0, "threads": 3, "announce_author": True, "skip_code": True,
             "resume": True, "selection_max_age": 600, "pdf_layout": False, "show_player": True}
@@ -555,6 +557,31 @@ def skip(direction):
         mpv_cmd("set_property", "time-pos", starts[target])
 
 
+def seek(n, cfg):
+    """Go to sentence n: instant if that audio is already made, otherwise restart speech from there."""
+    try:
+        rp = json.loads(REPLAY.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        notify("Nothing to go back to."); return
+    chunks = [tuple(c) for c in rp["chunks"]]
+    n = max(0, min(len(chunks) - 1, n))
+    sess, paused = session(), False
+    if is_playing() and sess.get("key") == rp["key"]:
+        i, starts = n - sess.get("first", 0), sess.get("starts", [])
+        if 0 <= i < len(starts):
+            mpv_cmd("set_property", "time-pos", starts[i]); return
+        paused = bool(mpv_cmd("get_property", "pause"))
+    speak(rp["title"], chunks, rp["key"], cfg, start=n, paused=paused)
+
+
+def resume(cfg):
+    try:
+        key = json.loads(REPLAY.read_text())["key"]
+    except (FileNotFoundError, json.JSONDecodeError, KeyError):
+        notify("Nothing to resume."); return
+    seek(load_positions().get(key, {}).get("chunk", 0), cfg)
+
+
 def status():
     sess = session()
     if not is_playing():
@@ -588,28 +615,34 @@ def lang_for(voice):
     return "en-gb" if voice[:1] == "b" else "en-us"
 
 
-def speak(title, chunks, key, cfg, restart=False):
+def speak(title, chunks, key, cfg, restart=False, start=None, paused=False):
     import numpy as np
-    first = 0
-    if cfg["resume"] and not restart and key:
+    first = start or 0
+    if start is None and cfg["resume"] and not restart and key:
         saved = load_positions().get(key)
         if saved and 0 < saved.get("chunk", 0) < len(chunks) - 1:
             first = saved["chunk"]
             notify(f"Resuming at {100 * first // len(chunks)}%  (Super+Alt+R → Restart to start over)")
-    stop_existing()
     RUN.mkdir(parents=True, exist_ok=True)
-    os.setpgrp()
+    lock = open(RUN / "start.lock", "w")
+    fcntl.flock(lock, fcntl.LOCK_EX)                     # one reader at a time, even if seeks pile up
+    stop_existing()
+    try:
+        os.setpgrp()
+    except PermissionError:                              # already a group/session leader (launched by the player)
+        pass
     os.nice(5)
     PIDFILE.write_text(str(os.getpgrp()))
+    fcntl.flock(lock, fcntl.LOCK_UN); lock.close()
     try:
         speed = float((STATE / "speed").read_text())
     except (FileNotFoundError, ValueError):
         speed = float(cfg["speed"])
     mins = sum(len(c) for c, _ in chunks[first:]) / 15 / 60 / speed     # ~15 chars/s spoken
-    if not sys.stderr.isatty():
+    if start is None and not sys.stderr.isatty():
         notify(f"{title or 'Text'} — about {max(1, round(mins))} min. Super+R pause, Super+Shift+R stop.",
                title="Reading aloud")
-    mpv = subprocess.Popen(["mpv", "--no-video", "--really-quiet", "--idle=no", f"--speed={speed}",
+    mpv = subprocess.Popen(["mpv", "--no-video", "--really-quiet", "--idle=no", f"--speed={speed}", f"--pause={'yes' if paused else 'no'}",
                             f"--input-ipc-server={SOCK}", f"--force-media-title={title or 'Read Aloud'}",
                             "--demuxer=rawaudio", "--demuxer-rawaudio-format=floatle",
                             f"--demuxer-rawaudio-rate={RATE}", "--demuxer-rawaudio-channels=1",
@@ -617,6 +650,7 @@ def speak(title, chunks, key, cfg, restart=False):
                             *os.environ.get("READ_ALOUD_MPV_ARGS", "").split(), "-"], stdin=subprocess.PIPE)
     sess = {"title": title, "key": key, "first": first, "total": len(chunks), "starts": []}
     (RUN / "chunks.json").write_text(json.dumps([c for c, _ in chunks]))
+    REPLAY.write_text(json.dumps({"title": title, "key": key, "chunks": chunks}))
     SESSION.write_text(json.dumps(sess))
     if cfg["show_player"]:
         open_player(auto=True)
@@ -663,10 +697,11 @@ def main():
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("input", nargs="*")
     for flag in ("player", "selection", "clipboard", "print", "stop", "context", "toggle", "auto", "pause", "faster",
-                 "slower", "back", "forward", "status", "restart", "voices", "mark-selection", "help"):
+                 "slower", "back", "forward", "status", "restart", "voices", "mark-selection", "help", "resume"):
         ap.add_argument(f"--{flag}", action="store_true")
     ap.add_argument("-h", action="store_true", dest="help")
     ap.add_argument("--out")
+    ap.add_argument("--seek", type=int)
     ap.add_argument("--voice")
     ap.add_argument("--speed", type=float)
     a = ap.parse_args()
@@ -695,6 +730,10 @@ def main():
         skip(-1 if a.back else 1) if is_playing() else notify("Not reading anything."); return
     if a.status:
         status(); return
+    if a.seek is not None:
+        seek(a.seek, cfg); return
+    if a.resume:
+        resume(cfg); return
     if a.voices:
         print("\n".join(sorted(tts(cfg).get_voices()))); return
     if a.restart and not a.input and not (a.context or a.toggle or a.auto):
