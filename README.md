@@ -76,6 +76,10 @@ show_player = true
 
 Troubleshooting: runs started from a hotkey log to `$XDG_RUNTIME_DIR/read-aloud/last.log`, and any error also shows as a notification.
 
+## Support
+
+Read Aloud is free and always will be. If it saves you time, you can [buy me a coffee on Ko-fi](https://ko-fi.com/emostomper). ☕
+
 ## Credits & licenses
 
 Read Aloud is MIT licensed. It installs (does not bundle) [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) (MIT) with the Kokoro-82M model (Apache-2.0) and espeak-ng (GPL-3.0) for phonemes, [trafilatura](https://github.com/adbar/trafilatura) (Apache-2.0) for article extraction, onnxruntime (MIT), python-docx (MIT), EbookLib (AGPL-3.0), Beautiful Soup (MIT) and soundfile (BSD-3).
