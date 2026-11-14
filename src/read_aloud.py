@@ -404,6 +404,8 @@ def tidy(t):
     t = re.sub(r"https?://\S+", "", t)
     t = re.sub(r"\[(\d+|[a-z]|citation needed|note \d+|edit)\]", "", t, flags=re.I)
     t = re.sub(r"[\U0001F000-\U0001FAFF☀-➿️]", "", t)          # emoji
+    t = re.sub(r"[\u2500-\u259F\u25A0-\u25FF]+", " ", t)           # box-drawing lines, blocks, shapes (text diagrams)
+    t = re.sub(r"[-=_~*#|+]{3,}", " ", t)                           # ASCII rules and table borders
     return re.sub(r"\s+", " ", t).strip()
 
 
@@ -642,7 +644,11 @@ def speak(title, chunks, key, cfg, restart=False, start=None, paused=False):
     if start is None and not sys.stderr.isatty():
         notify(f"{title or 'Text'} — about {max(1, round(mins))} min. Super+R pause, Super+Shift+R stop.",
                title="Reading aloud")
-    mpv = subprocess.Popen(["mpv", "--no-video", "--really-quiet", "--idle=no", f"--speed={speed}", f"--pause={'yes' if paused else 'no'}",
+    try:
+        volume = max(0, min(100, int(float((STATE / "volume").read_text()))))
+    except (FileNotFoundError, ValueError):
+        volume = 100
+    mpv = subprocess.Popen(["mpv", "--no-video", "--really-quiet", "--idle=no", f"--speed={speed}", f"--volume={volume}", f"--pause={'yes' if paused else 'no'}",
                             f"--input-ipc-server={SOCK}", f"--force-media-title={title or 'Read Aloud'}",
                             "--demuxer=rawaudio", "--demuxer-rawaudio-format=floatle",
                             f"--demuxer-rawaudio-rate={RATE}", "--demuxer-rawaudio-channels=1",

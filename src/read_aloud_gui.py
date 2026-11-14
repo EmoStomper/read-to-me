@@ -17,7 +17,9 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 RUN = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "read-aloud"
 CLI = str(Path.home() / ".local/bin/read-aloud")
 APP_ID = "io.github.emostomper.ReadAloud"
-POSITIONS = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "read-aloud/positions.json"
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "read-aloud"
+POSITIONS = STATE / "positions.json"
+VOLUME = STATE / "volume"                     # 0–100, remembered; read-aloud starts mpv at this volume
 STOPPED_FOR = 2 * 3600        # offer to resume something stopped within the last 2 hours
 THEME = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omarchy/current/theme"
 FALLBACK = {"background": "#0E2A2E", "foreground": "#EAF6EF", "accent": "#FFB86B",
@@ -29,6 +31,8 @@ ICONS = {  # stroke/fill SVG paths, drawn in the theme colour
     "pause": '<rect x="6" y="5" width="4" height="14" fill="{c}"/><rect x="14" y="5" width="4" height="14" fill="{c}"/>',
     "play": '<path d="M7 4l13 8-13 8z" fill="{c}"/>',
     "stop": '<rect x="4" y="4" width="16" height="16" fill="{c}"/>',
+    "muted": '<path d="M11 5L6 9H3v6h3l5 4z" fill="none" stroke="{c}" stroke-width="2"/>'
+             '<path d="M16 9l5 6M21 9l-5 6" fill="none" stroke="{c}" stroke-width="2"/>',
     "speaker": '<path d="M11 5L6 9H3v6h3l5 4z" fill="none" stroke="{c}" stroke-width="2"/>'
                '<path d="M15.5 8.5a5 5 0 0 1 0 7" fill="none" stroke="{c}" stroke-width="2"/>',
 }
@@ -77,6 +81,15 @@ def css_for(c):
     button.ra-btn > * {{ margin: 0; padding: 0; }}
     button.ra-play:hover {{ background: {ac}; border-color: {fg}; }}
     button.ra-stop {{ font-size: 10.5px; padding: 0 10px; min-height: 26px; }}
+    button.ra-mute {{ background: none; border: none; min-width: 20px; min-height: 20px; padding: 0; box-shadow: none; }}
+    button.ra-mute:hover {{ background: {rgba(fg, .08)}; }}
+    scale.ra-vol {{ padding: 0; margin: 0; min-height: 14px; }}
+    scale.ra-vol trough {{ background: {c.get("lighter_background", FALLBACK["lighter_background"])}; min-height: 2px;
+                           border: none; border-radius: 0; }}
+    scale.ra-vol highlight {{ background: {ac}; min-height: 2px; border: none; border-radius: 0; }}
+    scale.ra-vol slider {{ background: {fg}; min-width: 8px; min-height: 8px; margin: -3px; border: none;
+                           border-radius: 0; box-shadow: none; }}
+    scale.ra-vol:hover trough, scale.ra-vol:hover highlight {{ min-height: 4px; }}
     .ra-drop {{ border: 1px dashed {rgba(fg, .28)}; background: {rgba(fg, .02)}; }}
     .ra-drop.dropping {{ border-color: {ac}; background: {rgba(ac, .08)}; }}
     .ra-drop-title {{ font-size: 13px; }}
@@ -202,7 +215,20 @@ class Player(Gtk.ApplicationWindow):
         b("play", "Pause / resume (Super+R)", ["--pause"], extra=["ra-play"])
         b("fwd", "Forward a sentence", ["--forward"])
         b("faster", "Faster", ["--faster"], label="+")
-        ctl.append(Gtk.Box(hexpand=True))
+        # volume: mute button + slider (scroll over it works too); remembered between readings
+        vol = Gtk.Box(spacing=4, hexpand=True, margin_start=6, margin_end=6, valign=Gtk.Align.CENTER)
+        self.mute = Gtk.Button(css_classes=["ra-btn", "ra-mute"], focus_on_click=False, tooltip_text="Mute",
+                               valign=Gtk.Align.CENTER)
+        self.mute.connect("clicked", lambda *_: self.toggle_mute())
+        self.vol = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
+        self.vol.set_draw_value(False); self.vol.set_hexpand(True); self.vol.add_css_class("ra-vol")
+        self.vol.set_focus_on_click(False)
+        self.vol.update_property([Gtk.AccessibleProperty.LABEL], ["Volume"])
+        self.vol.set_value(self.saved_volume())
+        self.vol.connect("value-changed", lambda s: self.set_volume(s.get_value()))
+        self.unmuted = self.vol.get_value() or 100
+        vol.append(self.mute); vol.append(self.vol)
+        ctl.append(vol)
         stop = b("stop", "Stop (Super+Shift+R)", ["--stop"], extra=["ra-stop"])
         for w in (top, self.sentence, scrub, ctl):
             r.append(w)
@@ -229,6 +255,8 @@ class Player(Gtk.ApplicationWindow):
 
     def set_icons(self, c):
         fg, bg, ac = c["foreground"], c["background"], c["accent"]
+        self.vol_icons = {"speaker": icon("speaker", fg, 14), "muted": icon("muted", fg, 14)}
+        self.mute.set_child(self.vol_icons["muted" if self.vol.get_value() == 0 else "speaker"])
         for key, name, col, size in (("back", "back", fg, 14), ("fwd", "fwd", fg, 14)):
             self.btns[key].set_child(icon(name, col, size))
         self.play_icons = {"pause": icon("pause", bg), "play": icon("play", bg)}
@@ -252,6 +280,30 @@ class Player(Gtk.ApplicationWindow):
             c = theme_colors()
             self.css.load_from_string(css_for(c))
             self.set_icons(c)
+
+    # ---------- volume ----------
+    @staticmethod
+    def saved_volume():
+        try:
+            return max(0, min(100, float(VOLUME.read_text())))
+        except (OSError, ValueError):
+            return 100
+
+    def set_volume(self, v):
+        v = round(v)
+        ipc("set_property", "volume", v)
+        try:
+            STATE.mkdir(parents=True, exist_ok=True); VOLUME.write_text(str(v))
+        except OSError:
+            pass
+        if v:
+            self.unmuted = v
+        self.mute.set_child(self.vol_icons["muted" if v == 0 else "speaker"])
+        self.vol.set_tooltip_text(f"Volume {v}%")
+        self.mute.set_tooltip_text("Unmute" if v == 0 else "Mute")
+
+    def toggle_mute(self):
+        self.vol.set_value(self.unmuted if self.vol.get_value() == 0 else 0)
 
     # ---------- actions ----------
     def act(self, key, args):
@@ -323,6 +375,10 @@ class Player(Gtk.ApplicationWindow):
 
     def on_key(self, _c, keyval, _code, state):
         k = Gdk.keyval_name(keyval)
+        if k in ("Up", "Down"):
+            self.vol.set_value(self.vol.get_value() + (5 if k == "Up" else -5)); return True
+        if k == "m":
+            self.toggle_mute(); return True
         acts = {"space": "play", "Left": "back", "Right": "fwd", "plus": "faster",
                 "equal": "faster", "KP_Add": "faster", "minus": "slower", "KP_Subtract": "slower"}
         flags = {"play": "--pause", "back": "--back", "fwd": "--forward", "faster": "--faster", "slower": "--slower"}

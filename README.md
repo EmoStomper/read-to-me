@@ -33,7 +33,7 @@ PDFs are read in column order with running headers, footers and page numbers rem
 
 Long articles and books resume where you stopped; *Restart* in the menu starts over.
 
-**Player window** (opens automatically while reading, closes itself when done): the current sentence, progress, time left and speed, plus back / pause / forward / slower / faster / stop. It floats, stays on top, doesn't steal focus, follows your Omarchy theme live, and moves with **Super + drag**. When focused: Space pauses, ← → skip sentences, + − change speed, Esc closes (reading continues).
+**Player window** (opens automatically while reading, closes itself when done): the current sentence, progress, time left and speed, plus back / pause / forward / slower / faster, a volume slider (remembered) and stop. It floats, stays on top, doesn't steal focus, follows your Omarchy theme live, and moves with **Super + drag**. When focused: Space pauses, ← → skip sentences, + − change speed, ↑ ↓ volume, M mutes, Esc closes (reading continues).
 
 ## Install
 
