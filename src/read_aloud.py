@@ -1,0 +1,767 @@
+"""read-aloud: read an article, a document, or text aloud with Kokoro TTS (offline, CPU only).
+
+  read-aloud https://example.com/article     article title + body only (menus/ads/comments dropped)
+  read-aloud report.pdf notes.docx book.epub file.md file.txt   (several are read in order)
+  read-aloud "some text"                     or pipe text in:  echo hi | read-aloud
+  read-aloud --context                       what Super+R does: fresh highlight > Brave tab > Nautilus file
+                                             > clipboard; pauses/resumes if already reading
+  read-aloud --clipboard | --selection       read the clipboard / the highlighted text
+  read-aloud --print SRC                     only show the text that would be read
+  read-aloud --out talk.wav SRC              save to .wav/.flac instead of playing
+Controls while reading:
+  --pause  --stop  --faster  --slower  --back  --forward  --status  --restart (ignore saved position)
+  --player                                   open the floating player window (read-aloud-gui)
+Options: --voice af_heart (see --voices), --speed 1.0. Config: ~/.config/read-aloud/config.toml
+"""
+import argparse, hashlib, json, os, queue, re, signal, socket, subprocess, sys, threading, time
+from pathlib import Path
+
+HOME = Path(os.environ.get("READ_ALOUD_HOME", Path.home() / ".local/share/read-aloud"))
+MODEL = HOME / "models" / "kokoro-v1.0.onnx"
+VOICES = HOME / "models" / "voices-v1.0.bin"
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "read-aloud"
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "read-aloud"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "read-aloud" / "config.toml"
+PIDFILE, SOCK, SESSION, SELFILE = RUN / "pid", RUN / "mpv.sock", RUN / "session.json", RUN / "selection.json"
+POSITIONS = STATE / "positions.json"
+RATE = 24000
+DEFAULTS = {"voice": "af_heart", "speed": 1.0, "threads": 3, "announce_author": True, "skip_code": True,
+            "resume": True, "selection_max_age": 600, "pdf_layout": False, "show_player": True}
+PAUSE = {"title": 0.8, "heading": 0.6, "para": 0.35, "item": 0.25, "chunk": 0.0}
+
+
+def load_config():
+    cfg = dict(DEFAULTS)
+    if CONFIG.exists():
+        import tomllib
+        try:
+            cfg.update(tomllib.loads(CONFIG.read_text()))
+        except Exception as e:
+            notify(f"Ignoring bad config {CONFIG}: {e}")
+    for k in DEFAULTS:
+        v = os.environ.get(f"READ_ALOUD_{k.upper()}")
+        if v is not None:
+            cfg[k] = type(DEFAULTS[k])(v) if not isinstance(DEFAULTS[k], bool) else v.lower() in ("1", "true", "yes")
+    return cfg
+
+
+def notify(msg, title="Read Aloud"):
+    print(msg, file=sys.stderr)
+    if not sys.stderr.isatty():
+        subprocess.run(["notify-send", "-a", "Read Aloud", "-i", "audio-speakers", title, msg], check=False)
+
+
+class Fail(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- extraction -> (title, [(kind, text)])
+
+UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+      "Chrome/130.0.0.0 Safari/537.36")
+CITATION = re.compile(r"\bRetrieved (on )?\d{1,2} \w+ \d{4}|\bRetrieved \w+ \d{1,2}, \d{4}|"
+                      r"Archived from the original|^\s*\d+( \d+)* \"|\bdoi:|\bISBN\b", re.I)
+END_SECTIONS = re.compile(r"^(references|notes|citations|sources|bibliography|external links|see also|"
+                          r"further reading|footnotes|related (articles|stories|posts))\b", re.I)
+BLOCKED = re.compile(r"just a moment|enable javascript|verify you are (a )?human|access denied|"
+                     r"are you a robot|captcha|subscribe to (continue|read)", re.I)
+
+
+def fetch(url):
+    import trafilatura, urllib.request
+    html = trafilatura.fetch_url(url)
+    if not html:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en"})
+            html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "ignore")
+        except Exception:
+            html = None
+    if not html:
+        raise Fail("Couldn't fetch this page. Select the article text (Ctrl+A in Speedreader) and press Super+R.")
+    return html
+
+
+APP_SITES = re.compile(r"^https?://([^/]*\.)?(claude\.ai|chatgpt\.com|chat\.openai\.com|gemini\.google\.com|"
+                       r"docs\.google\.com|drive\.google\.com|mail\.google\.com|notion\.so|discord\.com|"
+                       r"web\.whatsapp\.com|app\.slack\.com|figma\.com|outlook\.(live|office)\.com)(/|$)", re.I)
+NEED_SELECT = "This page only shows its content in your logged-in browser. Click into it, press Ctrl+A, then Super+R."
+
+
+def from_url(url, cfg):
+    import trafilatura
+    if APP_SITES.match(url):
+        raise Fail(NEED_SELECT)
+    from xml.etree import ElementTree as ET
+    html = fetch(url)
+    kw = dict(url=url, output_format="xml", include_comments=False, include_tables=False, include_images=False,
+              include_links=False, with_metadata=True)
+    xml = trafilatura.extract(html, favor_precision=True, **kw)
+    if not xml or len(xml) < 800:
+        xml = trafilatura.extract(html, favor_recall=True, **kw) or xml
+    if not xml:
+        raise Fail("No article text found on that page. Select the text and press Super+R.")
+    root = ET.fromstring(xml)
+    title, author = root.get("title"), root.get("author")
+    blocks = []
+    if author and cfg["announce_author"]:
+        blocks.append(("para", f"By {author}."))
+    main = root.find("main") if root.find("main") is not None else root
+    for el in main.iter():
+        tag = el.tag
+        if tag in ("head",):
+            h = "".join(el.itertext()).strip()
+            if END_SECTIONS.match(h):
+                break                                    # References / External links / See also ...
+            blocks.append(("heading", h))
+        elif tag == "p" and not _inside(main, el, ("item", "quote", "cell")):
+            t = "".join(el.itertext())
+            if not CITATION.search(t):
+                blocks.append(("para", t))
+        elif tag == "item":
+            it = "".join(el.itertext()).strip()
+            if it[:1] in "↑^" or re.match(r"^\d+\.\s*\^", it) or CITATION.search(it):
+                continue                                 # footnote/reference entries
+            blocks.append(("item", it))
+        elif tag == "quote":
+            blocks.append(("para", "".join(el.itertext())))
+        elif tag == "code" and not cfg["skip_code"]:
+            blocks.append(("para", "Code omitted."))
+    body = " ".join(t for _, t in blocks)
+    if len(body) < 300 and BLOCKED.search(body or html[:5000]):
+        raise Fail("This page blocks automated reading. Select the article text and press Super+R.")
+    if len(body) < 200:
+        raise Fail(NEED_SELECT)
+    return title, blocks
+
+
+def _inside(root, el, tags):
+    parents = {c: p for p in root.iter() for c in p}
+    p = parents.get(el)
+    while p is not None:
+        if p.tag in tags:
+            return True
+        p = parents.get(p)
+    return False
+
+
+def from_pdf(p, cfg):
+    args = ["pdftotext", "-enc", "UTF-8"] + (["-layout"] if cfg["pdf_layout"] else []) + [str(p), "-"]
+    out = subprocess.run(args, capture_output=True, text=True).stdout
+    pages = [pg.split("\n") for pg in out.split("\f")]
+    if not out.strip():
+        raise Fail("This PDF has no text layer (it's a scan), so it can't be read aloud.")
+    # running headers/footers: edge lines that recur (digits normalised) on >= half the pages
+    from collections import Counter
+    norm = lambda s: re.sub(r"\d+", "#", s.strip())
+    edges = Counter()
+    for pg in pages:
+        lines = [l for l in pg if l.strip()]
+        for l in set(lines[:2] + lines[-2:]):
+            edges[norm(l)] += 1
+    common = {k for k, n in edges.items() if len(pages) > 3 and n >= len(pages) / 2}
+    keep = []
+    for pg in pages:
+        lines = [l for l in pg if l.strip()]
+        for i, l in enumerate(lines):
+            edge = i < 2 or i >= len(lines) - 2
+            if (edge and norm(l) in common) or re.fullmatch(r"\s*(page\s*)?\d+(\s*(of|/)\s*\d+)?\s*", l, re.I):
+                continue
+            keep.append(l)
+        keep.append("")
+    info = subprocess.run(["pdfinfo", str(p)], capture_output=True, text=True).stdout
+    m = re.search(r"^Title:\s*(.+)$", info, re.M)
+    title = m.group(1).strip() if m and m.group(1).strip().lower() not in ("", "untitled", "output") else p.stem
+    return title, text_blocks("\n".join(keep))
+
+
+def from_docx(p, cfg):
+    import docx
+    blocks = []
+    for par in docx.Document(str(p)).paragraphs:
+        t = par.text.strip()
+        if not t:
+            continue
+        style = (par.style.name or "").lower() if par.style is not None else ""
+        kind = "heading" if style.startswith(("heading", "title")) else "item" if "list" in style else "para"
+        blocks.append((kind, t))
+    return p.stem, blocks
+
+
+def from_epub(p, cfg):
+    import ebooklib
+    from ebooklib import epub
+    from bs4 import BeautifulSoup
+    book = epub.read_epub(str(p), {"ignore_ncx": True})
+    title = (book.get_metadata("DC", "title") or [[p.stem]])[0][0]
+    blocks = []
+    for idref, linear in book.spine:
+        item = book.get_item_with_id(idref)
+        if item is None or linear == "no" or item.get_type() != ebooklib.ITEM_DOCUMENT:
+            continue
+        if isinstance(item, epub.EpubNav) or re.search(r"(^|/)(nav|toc|cover)", item.get_name(), re.I):
+            continue
+        soup = BeautifulSoup(item.get_content(), "html.parser")
+        for t in soup(["script", "style", "nav", "table", "pre", "code", "sup"]):
+            t.decompose()
+        for el in soup.find_all(["h1", "h2", "h3", "h4", "p", "li", "blockquote"]):
+            if el.find(["p", "li"]):
+                continue
+            text = el.get_text(" ", strip=True)
+            if text:
+                blocks.append(("heading" if el.name[0] == "h" else "item" if el.name == "li" else "para", text))
+    return title, blocks
+
+
+def from_html_file(p, cfg):
+    return from_url_html(p.read_text(errors="ignore"), cfg, p.stem)
+
+
+def from_url_html(html, cfg, name):
+    import trafilatura
+    t = trafilatura.extract(html, favor_precision=True) or ""
+    return name, text_blocks(t)
+
+
+def from_markdown(text):
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    blocks = []
+    for para in re.split(r"\n\s*\n", text):
+        for line in [para] if not re.match(r"^\s*([#>]|[-*+] |\d+\. )", para) else para.split("\n"):
+            m = re.match(r"^\s*(#+)\s*(.*)", line)
+            if m:
+                blocks.append(("heading", m.group(2)))
+            elif re.match(r"^\s*([-*+]|\d+\.)\s+", line):
+                blocks.append(("item", re.sub(r"^\s*([-*+]|\d+\.)\s+", "", line)))
+            else:
+                blocks.append(("para", re.sub(r"^\s*>\s?", "", line, flags=re.M)))
+    return [(k, re.sub(r"[*_`|]", "", t)) for k, t in blocks]
+
+
+def text_blocks(t):
+    t = re.sub(r"-\n(\w)", r"\1", t)                              # de-hyphenate PDF line breaks
+    blocks = []
+    for para in re.split(r"\n\s*\n", t):
+        lines = [l.strip() for l in para.split("\n") if l.strip()]
+        if not lines:
+            continue
+        # short line without end punctuation followed by more text -> heading
+        if len(lines) > 1 and len(lines[0]) < 80 and not re.search(r"[.!?:;,]$", lines[0]):
+            blocks.append(("heading", lines[0])); lines = lines[1:]
+        blocks.append(("para", " ".join(lines)))
+    return blocks
+
+
+def as_file(src):
+    """A Path if src looks like an existing file path, else None (never treats long/multiline text as a path)."""
+    if not src or "\n" in src or len(src) > 1024:
+        return None
+    try:
+        p = Path(src).expanduser()
+        return p if p.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
+def load_source(src, cfg):
+    """Returns (title, blocks, key)."""
+    if re.match(r"^https?://\S+$", src):
+        title, blocks = from_url(src, cfg)
+        return title, blocks, src
+    p = as_file(src)
+    if p:
+        ext = p.suffix.lower()
+        f = {".pdf": from_pdf, ".docx": from_docx, ".epub": from_epub, ".html": from_html_file,
+             ".htm": from_html_file}.get(ext)
+        if f:
+            title, blocks = f(p, cfg)
+        else:
+            text = p.read_text(errors="ignore")
+            title, blocks = p.stem, (from_markdown(text) if ext in (".md", ".markdown") else text_blocks(text))
+        return title, blocks, str(p.resolve())
+    return None, text_blocks(src), "text:" + hashlib.sha1(src.encode()).hexdigest()
+
+
+# ---------------------------------------------------------------- context (Super+R)
+
+def sh(*cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw).stdout
+
+
+def active_window():
+    try:
+        return json.loads(sh("hyprctl", "activewindow", "-j") or "{}")
+    except json.JSONDecodeError:
+        return {}
+
+
+def send_shortcut(mods, key):
+    # Hyprland-native key send: unlike wtype, the physically held SUPER does not merge into the chord.
+    for state in ("down", "up"):
+        sh("hyprctl", "eval", f'hl.dispatch(hl.dsp.send_key_state({{ mods = "{mods}", key = "{key}", state = "{state}" }}))')
+        time.sleep(0.05)
+
+
+def wait_for_release(timeout=1.5):
+    time.sleep(0.25)                                  # let the user lift Super+R
+
+
+def grab_via_clipboard(steps, mime=None):
+    """Run key steps that copy something, read it, then restore the previous text clipboard."""
+    types = sh("wl-paste", "--list-types").split()
+    saved = sh("wl-paste", "--no-newline") if any(t.startswith("text/") for t in types) else None
+    sh("wl-copy", "--clear")
+    for mods, key, delay in steps:
+        send_shortcut(mods, key); time.sleep(delay)
+    got = ""
+    for _ in range(10):
+        got = sh("wl-paste", "--no-newline", *(["--type", mime] if mime else []))
+        if got.strip() and got.strip() != "Nothing is copied":
+            break
+        got = ""
+        time.sleep(0.05)
+    if saved is not None:
+        subprocess.run(["wl-copy"], input=saved, text=True)
+    return got.strip()
+
+
+def fresh_selection(cfg, win):
+    sel = ""
+    for _ in range(3):                                  # primary reads are occasionally empty for a moment
+        sel = sh("wl-paste", "--primary", "--no-newline").strip()
+        if sel and sel != "Nothing is copied":
+            break
+        sel = ""; time.sleep(0.08)
+    if not sel:
+        return ""
+    try:
+        meta = json.loads(SELFILE.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return sel                                     # no watcher running: old behaviour
+    if time.time() - meta.get("time", 0) > cfg["selection_max_age"]:
+        return ""
+    if meta.get("address") and win.get("address") and meta["address"] != win["address"]:
+        return ""
+    return sel
+
+
+def mark_selection():
+    sys.stdin.read() if not sys.stdin.isatty() else None
+    RUN.mkdir(parents=True, exist_ok=True)
+    SELFILE.write_text(json.dumps({"time": time.time(), "address": active_window().get("address")}))
+
+
+TERMINALS = {"foot", "Alacritty", "alacritty", "kitty", "com.mitchellh.ghostty", "org.wezfurlong.wezterm",
+             "org.gnome.Console", "org.gnome.Ptyxis", "xterm", "konsole"}
+
+
+def is_terminal(win):
+    tags = [t.rstrip("*") for t in win.get("tags", [])]
+    return "terminal" in tags or win.get("class", "") in TERMINALS
+
+
+def context_source(cfg):
+    win = active_window()
+    cls = win.get("class", "")
+    sel = fresh_selection(cfg, win)
+    if sel:
+        sh("wl-copy", "--primary", "--clear")
+        return sel
+    if is_playing():
+        return None                                    # caller toggles pause
+    wait_for_release()
+    if cls == "org.gnome.Nautilus":
+        uris = grab_via_clipboard([("CTRL", "C", 0.15)], mime="text/uri-list")
+        from urllib.parse import unquote, urlparse
+        files = [unquote(urlparse(u.strip()).path) for u in uris.splitlines() if u.startswith("file://")]
+        if files:
+            return files
+    if not is_terminal(win):
+        # copy whatever is highlighted in the focused app (works where primary selection doesn't, e.g. iframes)
+        copied = grab_via_clipboard([("CTRL", "C", 0.15)])
+        if copied and copied != "Nothing is copied":
+            return copied
+    if cls == "brave-browser":
+        url = grab_via_clipboard([("CTRL", "L", 0.12), ("CTRL", "C", 0.12), ("", "Escape", 0.05)])
+        if re.match(r"^https?://\S+$", url):
+            return url
+    types = sh("wl-paste", "--list-types").split()
+    if "text/uri-list" in types:
+        from urllib.parse import unquote, urlparse
+        files = [unquote(urlparse(u.strip()).path) for u in sh("wl-paste", "--type", "text/uri-list").splitlines()
+                 if u.startswith("file://")]
+        if files:
+            return files
+    return sh("wl-paste", "--no-newline").strip()
+
+
+# ---------------------------------------------------------------- chunking
+
+def tidy(t):
+    t = re.sub(r"https?://\S+", "", t)
+    t = re.sub(r"\[(\d+|[a-z]|citation needed|note \d+|edit)\]", "", t, flags=re.I)
+    t = re.sub(r"[\U0001F000-\U0001FAFF☀-➿️]", "", t)          # emoji
+    return re.sub(r"\s+", " ", t).strip()
+
+
+def build_chunks(title, blocks, limit=350):
+    """[(text, pause_after_seconds)] — title first and alone so speech starts quickly."""
+    out = []
+    if title and tidy(title):
+        out.append((tidy(title).rstrip(".") + ".", PAUSE["title"]))
+    for kind, text in blocks:
+        text = tidy(text)
+        if not re.search(r"\w", text):
+            continue
+        if kind in ("heading", "item") and not re.search(r"[.!?:;]$", text):
+            text += "."
+        pieces, buf = [], ""
+        for s in re.split(r"(?<=[.!?;:])\s+", text):
+            while len(s) > limit:
+                cut = max(s.rfind(", ", 0, limit), s.rfind(" ", 0, limit))
+                cut = cut if cut > 50 else limit
+                pieces.append(s[:cut + 1].strip()); s = s[cut + 1:].strip()
+            if buf and len(buf) + len(s) + 1 > limit:
+                pieces.append(buf); buf = s
+            else:
+                buf = f"{buf} {s}".strip()
+        if buf:
+            pieces.append(buf)
+        for i, p in enumerate(pieces):
+            out.append((p, PAUSE[kind] if i == len(pieces) - 1 else PAUSE["chunk"]))
+    return out
+
+
+# ---------------------------------------------------------------- playback control (mpv IPC)
+
+def mpv_cmd(*command):
+    try:
+        s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(str(SOCK))
+        s.sendall((json.dumps({"command": list(command)}) + "\n").encode())
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        s.close()
+        for line in data.decode().splitlines():
+            msg = json.loads(line)
+            if "error" in msg:
+                return msg.get("data")
+    except (OSError, ValueError):
+        return None
+
+
+def is_playing():
+    try:
+        os.killpg(int(PIDFILE.read_text()), 0)
+        return SOCK.exists()
+    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        return False
+
+
+def session():
+    try:
+        return json.loads(SESSION.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def current_index(sess, pos=None):
+    pos = mpv_cmd("get_property", "time-pos") if pos is None else pos
+    starts = sess.get("starts", [])
+    if pos is None or not starts:
+        return sess.get("first", 0), pos
+    i = max((j for j, s in enumerate(starts) if s <= pos + 0.05), default=0)
+    return sess.get("first", 0) + i, pos
+
+
+def save_position(sess=None):
+    sess = sess or session()
+    if not sess.get("key"):
+        return
+    idx, at = current_index(sess)
+    if at is None:
+        return                                           # mpv already gone: keep the last good save
+    pos = load_positions()
+    if idx + 1 >= sess.get("total", 0):
+        pos.pop(sess["key"], None)
+    else:
+        pos[sess["key"]] = {"chunk": idx, "total": sess.get("total"), "title": sess.get("title"), "time": time.time()}
+    STATE.mkdir(parents=True, exist_ok=True)
+    POSITIONS.write_text(json.dumps(pos, indent=1))
+
+
+def load_positions():
+    try:
+        return json.loads(POSITIONS.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return {}
+
+
+def cleanup_own():
+    """Remove runtime files only if they still belong to this process group (a newer reader may own them)."""
+    try:
+        if int(PIDFILE.read_text()) != os.getpgrp():
+            return
+    except (FileNotFoundError, ValueError):
+        pass
+    for f in (PIDFILE, SOCK, SESSION):
+        f.unlink(missing_ok=True)
+
+
+def stop_existing(save=True):
+    if not is_playing():
+        PIDFILE.unlink(missing_ok=True)
+        return False
+    if save:
+        save_position()
+    try:
+        pg = int(PIDFILE.read_text())
+        os.killpg(pg, signal.SIGTERM)
+        for _ in range(40):                              # wait up to 2 s for the old reader to exit
+            time.sleep(0.05)
+            os.killpg(pg, 0)
+    except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
+        pass
+    for f in (PIDFILE, SOCK, SESSION):
+        f.unlink(missing_ok=True)
+    return True
+
+
+
+def set_speed(delta):
+    cur = mpv_cmd("get_property", "speed") or 1.0
+    new = round(min(2.5, max(0.5, cur + delta)), 2)
+    mpv_cmd("set_property", "speed", new)
+    STATE.mkdir(parents=True, exist_ok=True)
+    (STATE / "speed").write_text(str(new))
+    notify(f"Speed {new:.1f}×")
+
+
+def skip(direction):
+    sess = session()
+    idx, pos = current_index(sess)
+    starts = sess.get("starts", [])
+    i = idx - sess.get("first", 0)
+    # "back" restarts the current sentence unless we're within 1.5 s of its start
+    if direction < 0 and pos is not None and i < len(starts) and pos - starts[i] > 1.5:
+        target = i
+    else:
+        target = i + direction
+    if 0 <= target < len(starts):
+        mpv_cmd("set_property", "time-pos", starts[target])
+
+
+def status():
+    sess = session()
+    if not is_playing():
+        notify("Not reading anything."); return
+    idx, pos = current_index(sess)
+    total = sess.get("total") or 1
+    paused = mpv_cmd("get_property", "pause")
+    speed = mpv_cmd("get_property", "speed") or 1.0
+    notify(f"{'Paused' if paused else 'Reading'}: {sess.get('title') or 'text'} — {100 * idx // total}% "
+           f"({idx}/{total}), {speed:.1f}×")
+
+
+# ---------------------------------------------------------------- speech
+
+def tts(cfg):
+    import onnxruntime as ort
+    from kokoro_onnx import Kokoro
+    so = ort.SessionOptions()
+    so.intra_op_num_threads = int(cfg["threads"]); so.inter_op_num_threads = 1
+    s = ort.InferenceSession(str(MODEL), so, providers=["CPUExecutionProvider"])
+    return Kokoro.from_session(s, str(VOICES))
+
+
+def open_player(auto=False):
+    """Open the floating player (single instance: a second call just raises the existing window)."""
+    subprocess.Popen([str(Path.home() / ".local/bin/read-aloud-gui")] + (["--auto"] if auto else []),
+                     start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def lang_for(voice):
+    return "en-gb" if voice[:1] == "b" else "en-us"
+
+
+def speak(title, chunks, key, cfg, restart=False):
+    import numpy as np
+    first = 0
+    if cfg["resume"] and not restart and key:
+        saved = load_positions().get(key)
+        if saved and 0 < saved.get("chunk", 0) < len(chunks) - 1:
+            first = saved["chunk"]
+            notify(f"Resuming at {100 * first // len(chunks)}%  (Super+Alt+R → Restart to start over)")
+    stop_existing()
+    RUN.mkdir(parents=True, exist_ok=True)
+    os.setpgrp()
+    os.nice(5)
+    PIDFILE.write_text(str(os.getpgrp()))
+    try:
+        speed = float((STATE / "speed").read_text())
+    except (FileNotFoundError, ValueError):
+        speed = float(cfg["speed"])
+    mins = sum(len(c) for c, _ in chunks[first:]) / 15 / 60 / speed     # ~15 chars/s spoken
+    if not sys.stderr.isatty():
+        notify(f"{title or 'Text'} — about {max(1, round(mins))} min. Super+R pause, Super+Shift+R stop.",
+               title="Reading aloud")
+    mpv = subprocess.Popen(["mpv", "--no-video", "--really-quiet", "--idle=no", f"--speed={speed}",
+                            f"--input-ipc-server={SOCK}", f"--force-media-title={title or 'Read Aloud'}",
+                            "--demuxer=rawaudio", "--demuxer-rawaudio-format=floatle",
+                            f"--demuxer-rawaudio-rate={RATE}", "--demuxer-rawaudio-channels=1",
+                            "--cache=yes", "--demuxer-seekable-cache=yes", "--demuxer-max-back-bytes=512MiB",
+                            *os.environ.get("READ_ALOUD_MPV_ARGS", "").split(), "-"], stdin=subprocess.PIPE)
+    sess = {"title": title, "key": key, "first": first, "total": len(chunks), "starts": []}
+    (RUN / "chunks.json").write_text(json.dumps([c for c, _ in chunks]))
+    SESSION.write_text(json.dumps(sess))
+    if cfg["show_player"]:
+        open_player(auto=True)
+    model = tts(cfg)
+    voice, lang = cfg["voice"], lang_for(cfg["voice"])
+    q = queue.Queue(maxsize=3)
+
+    def produce():
+        try:
+            for text, pause in chunks[first:]:
+                samples, _ = model.create(text, voice=voice, speed=1.0, lang=lang)
+                q.put(np.concatenate([samples, np.zeros(int(RATE * pause), dtype=np.float32)]).astype("<f4"))
+        except Exception as e:
+            notify(f"Speech error: {e}")
+        q.put(None)
+
+    def on_term(*_):                                     # --stop saved the position before signalling
+        mpv.kill()
+        cleanup_own()
+        os._exit(0)
+    signal.signal(signal.SIGTERM, on_term)
+
+    threading.Thread(target=produce, daemon=True).start()
+    t = 0.0
+    try:
+        while (buf := q.get()) is not None:
+            sess["starts"].append(round(t, 3))
+            SESSION.write_text(json.dumps(sess))
+            t += len(buf) / RATE
+            mpv.stdin.write(buf.tobytes()); mpv.stdin.flush()
+        mpv.stdin.close(); mpv.wait()
+        p = load_positions(); p.pop(key, None)
+        STATE.mkdir(parents=True, exist_ok=True); POSITIONS.write_text(json.dumps(p, indent=1))
+    except (BrokenPipeError, KeyboardInterrupt):
+        save_position(sess)
+    finally:
+        mpv.kill()
+        cleanup_own()
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("input", nargs="*")
+    for flag in ("player", "selection", "clipboard", "print", "stop", "context", "toggle", "auto", "pause", "faster",
+                 "slower", "back", "forward", "status", "restart", "voices", "mark-selection", "help"):
+        ap.add_argument(f"--{flag}", action="store_true")
+    ap.add_argument("-h", action="store_true", dest="help")
+    ap.add_argument("--out")
+    ap.add_argument("--voice")
+    ap.add_argument("--speed", type=float)
+    a = ap.parse_args()
+    from urllib.parse import unquote, urlparse
+    a.input = [unquote(urlparse(x).path) if x.startswith("file://") else x for x in a.input]
+    cfg = load_config()
+    if a.voice:
+        cfg["voice"] = a.voice
+    if a.speed:
+        cfg["speed"] = a.speed
+        STATE.mkdir(parents=True, exist_ok=True); (STATE / "speed").write_text(str(a.speed))
+
+    if a.help:
+        print(__doc__); return
+    if a.mark_selection:
+        mark_selection(); return
+    if a.player:
+        open_player(); return
+    if a.stop:
+        stop_existing(); return
+    if a.pause:
+        mpv_cmd("cycle", "pause") if is_playing() else notify("Not reading anything."); return
+    if a.faster or a.slower:
+        set_speed(0.1 if a.faster else -0.1) if is_playing() else notify("Not reading anything."); return
+    if a.back or a.forward:
+        skip(-1 if a.back else 1) if is_playing() else notify("Not reading anything."); return
+    if a.status:
+        status(); return
+    if a.voices:
+        print("\n".join(sorted(tts(cfg).get_voices()))); return
+    if a.restart and not a.input and not (a.context or a.toggle or a.auto):
+        sess = session()
+        if sess.get("key"):
+            p = load_positions(); p.pop(sess["key"], None)
+            STATE.mkdir(parents=True, exist_ok=True); POSITIONS.write_text(json.dumps(p))
+            src = sess["key"]
+            if src.startswith("text:"):
+                notify("Can't restart pasted text; read it again."); return
+            stop_existing(save=False)
+            a.input = [src]
+        else:
+            notify("Nothing to restart."); return
+
+    try:
+        if a.context or a.toggle or a.auto:
+            src = context_source(cfg)
+            if src is None:
+                mpv_cmd("cycle", "pause"); return
+            sources = src if isinstance(src, list) else [src]
+        elif a.selection or a.clipboard:
+            sources = [sh("wl-paste", "--no-newline", *(["--primary"] if a.selection else [])).strip()]
+        elif a.input:
+            # several files/URLs: read each in turn; otherwise all words are one text
+            if all(re.match(r"^https?://", s) or as_file(s) for s in a.input):
+                sources = a.input
+            else:
+                sources = [" ".join(a.input)]
+        elif not sys.stdin.isatty():
+            sources = [sys.stdin.read()]
+        else:
+            print(__doc__); return
+        sources = [s for s in sources if s and s.strip()]
+        if not sources:
+            raise Fail("Nothing to read. Highlight text, or copy a link or file, then press Super+R.")
+
+        title, chunks, keys = None, [], []
+        for s in sources:
+            t, blocks, key = load_source(s.strip(), cfg)
+            title = title or t
+            chunks += build_chunks(t if len(sources) > 1 or t else None, blocks)
+            keys.append(key)
+        if not chunks:
+            raise Fail("No readable text found.")
+        key = "|".join(keys)
+    except Fail as e:
+        notify(str(e)); sys.exit(1)
+
+    if a.print:
+        print("\n".join(f"{c}{'  ⏸' if p >= 0.5 else ''}" for c, p in chunks)); return
+    if a.out:
+        import numpy as np, soundfile as sf
+        model = tts(cfg)
+        audio = [np.concatenate([model.create(c, voice=cfg["voice"], lang=lang_for(cfg["voice"]))[0],
+                                 np.zeros(int(RATE * p), dtype=np.float32)]) for c, p in chunks]
+        sf.write(a.out, np.concatenate(audio), RATE)
+        print(f"Saved {a.out}"); return
+    speak(title, chunks, key, cfg, restart=a.restart)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:                                # never fail silently from a hotkey
+        import traceback; traceback.print_exc()
+        notify(f"Something went wrong: {e}. Details: $XDG_RUNTIME_DIR/read-aloud/last.log")
+        sys.exit(1)

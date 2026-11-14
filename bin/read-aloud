@@ -1,0 +1,8 @@
+#!/bin/sh
+# Read Aloud CLI. When launched from a hotkey/menu (no terminal), keep a log of the last runs.
+APP="${READ_ALOUD_HOME:-$HOME/.local/share/read-aloud}"
+if [ ! -t 2 ]; then
+  mkdir -p "${XDG_RUNTIME_DIR:-/tmp}/read-aloud"
+  exec "$APP/venv/bin/python" "$APP/read_aloud.py" "$@" 2>>"${XDG_RUNTIME_DIR:-/tmp}/read-aloud/last.log"
+fi
+exec "$APP/venv/bin/python" "$APP/read_aloud.py" "$@"

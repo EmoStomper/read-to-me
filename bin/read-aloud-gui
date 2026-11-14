@@ -1,0 +1,4 @@
+#!/bin/sh
+# Read Aloud floating player (GTK4, system Python with python-gobject).
+APP="${READ_ALOUD_HOME:-$HOME/.local/share/read-aloud}"
+exec /usr/bin/python "$APP/read_aloud_gui.py" "$@"

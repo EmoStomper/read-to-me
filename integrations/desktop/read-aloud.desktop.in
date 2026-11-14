@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Read Aloud
+GenericName=Text to Speech
+Comment=Read an article, document or text aloud (offline)
+Exec=@BIN@/read-aloud %U
+Icon=audio-speakers
+Terminal=false
+Categories=Utility;Accessibility;
+MimeType=application/pdf;application/epub+zip;text/plain;text/markdown;text/html;application/vnd.openxmlformats-officedocument.wordprocessingml.document;
