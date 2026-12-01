@@ -13,6 +13,7 @@ Controls while reading:
   --seek N (go to sentence N)  --resume (continue the last thing read, even after --stop)
   --player                                   open the floating player window (read-aloud-gui)
   --menu                                     the Super+Alt+R menu;  --set-voice bf_emma  change the voice
+  --doctor                                   check the install (safe to paste into a bug report);  --version
 Options: --voice af_heart (see --voices), --speed 1.0. Config: ~/.config/read-aloud/config.toml
 """
 import argparse, fcntl, hashlib, json, os, queue, re, signal, socket, subprocess, sys, threading, time
@@ -79,7 +80,12 @@ def load_config():
 def notify(msg, title="Read Aloud"):
     print(msg, file=sys.stderr)
     if not sys.stderr.isatty():
-        subprocess.run(["notify-send", "-a", "Read Aloud", "-i", "audio-speakers", "--", title, msg], check=False)
+        import html                                      # notification bodies are markup: show titles as written
+        try:
+            subprocess.run(["notify-send", "-a", "Read Aloud", "-i", "audio-speakers", "--", title,
+                            html.escape(msg, quote=False)], check=False)
+        except FileNotFoundError:
+            pass
 
 
 class Fail(Exception):
@@ -253,30 +259,54 @@ def from_docx(p, cfg):
     return p.stem, blocks
 
 
+EPUB_ENTRY_MAX = 20 * 1024 * 1024                        # one chapter file larger than this is skipped
+
+
 def from_epub(p, cfg):
+    """EPUB = a zip: META-INF/container.xml names the package (.opf), whose spine lists the chapters in order.
+    Only spine documents are opened, one at a time; navigation, table of contents and cover pages are skipped."""
     check_zip(p)
-    import ebooklib
-    from ebooklib import epub
+    import posixpath, zipfile
+    from xml.etree import ElementTree as ET
     from bs4 import BeautifulSoup
-    book = epub.read_epub(str(p), {"ignore_ncx": True})
-    title = (book.get_metadata("DC", "title") or [[p.stem]])[0][0]
-    blocks = []
-    for idref, linear in book.spine:
-        item = book.get_item_with_id(idref)
-        if item is None or linear == "no" or item.get_type() != ebooklib.ITEM_DOCUMENT:
-            continue
-        if isinstance(item, epub.EpubNav) or re.search(r"(^|/)(nav|toc|cover)", item.get_name(), re.I):
-            continue
-        soup = BeautifulSoup(item.get_content(), "html.parser")
-        for t in soup(["script", "style", "nav", "table", "pre", "code", "sup"]):
-            t.decompose()
-        for el in soup.find_all(["h1", "h2", "h3", "h4", "p", "li", "blockquote"]):
-            if el.find(["p", "li"]):
+    local = lambda el: el.tag.rsplit("}", 1)[-1]
+    with zipfile.ZipFile(p) as z:
+        try:
+            container = ET.fromstring(z.read("META-INF/container.xml"))
+            opf_path = next(el.get("full-path") for el in container.iter() if local(el) == "rootfile")
+            opf = ET.fromstring(z.read(opf_path))
+        except (KeyError, StopIteration, ET.ParseError):
+            raise Fail(f"{p.name} is damaged or not really an EPUB file.")
+        base = posixpath.dirname(opf_path)
+        title = next(("".join(el.itertext()).strip() for el in opf.iter() if local(el) == "title"), "") or p.stem
+        items = {el.get("id"): el for el in opf.iter() if local(el) == "item"}
+        names = set(z.namelist())
+        blocks = []
+        for ref in (el for el in opf.iter() if local(el) == "itemref"):
+            item = items.get(ref.get("idref"))
+            if item is None or ref.get("linear") == "no":
                 continue
-            text = el.get_text(" ", strip=True)
-            if text:
-                blocks.append(("heading" if el.name[0] == "h" else "item" if el.name == "li" else "para", text))
+            href = posixpath.normpath(posixpath.join(base, unquote_href(item.get("href", ""))))
+            if (item.get("media-type") not in ("application/xhtml+xml", "text/html")
+                    or "nav" in (item.get("properties") or "").split()
+                    or re.search(r"(^|/)(nav|toc|cover)", href, re.I) or href not in names
+                    or z.getinfo(href).file_size > EPUB_ENTRY_MAX):
+                continue
+            soup = BeautifulSoup(z.read(href), "html.parser")
+            for t in soup(["script", "style", "nav", "table", "pre", "code", "sup"]):
+                t.decompose()
+            for el in soup.find_all(["h1", "h2", "h3", "h4", "p", "li", "blockquote"]):
+                if el.find(["p", "li"]):
+                    continue
+                text = el.get_text(" ", strip=True)
+                if text:
+                    blocks.append(("heading" if el.name[0] == "h" else "item" if el.name == "li" else "para", text))
     return title, blocks
+
+
+def unquote_href(href):
+    from urllib.parse import unquote
+    return unquote(href.split("#", 1)[0])
 
 
 def from_html_file(p, cfg):
@@ -390,7 +420,7 @@ def active_window():
 # Synthetic keys go only where Ctrl+C means "copy": browsers (Omarchy's own browser tags) and file managers.
 # Terminals, IDEs, VM and remote-desktop viewers, games and unknown apps never get keys; highlight there instead.
 BROWSER_TAGS = {"chromium-based-browser", "firefox-based-browser"}
-FILE_MANAGERS = {"org.gnome.Nautilus"}
+FILE_MANAGERS = {"org.gnome.nautilus", "thunar", "nemo", "org.kde.dolphin", "pcmanfm", "pcmanfm-qt", "caja"}
 WEB_CONSOLES = re.compile(r"ttyd|proxmox|jupyter|cockpit|code-server|novnc|guacamole|devtools|cloud shell|"
                           r"web terminal|webssh", re.I)
 KEY_NAME = re.compile(r"^[A-Za-z0-9]*$")
@@ -413,7 +443,7 @@ def is_browser(win):
 
 
 def is_file_manager(win):
-    return win.get("class", "") in FILE_MANAGERS
+    return win.get("class", "").lower() in FILE_MANAGERS
 
 
 def keys_allowed(win):
@@ -640,11 +670,13 @@ def context_source(cfg):
                     return [("url", url)]
     except FocusChanged:
         notify("The window changed while Read Aloud was looking at it. Press Super+R again."); return []
-    except KeysUnsupported:
-        pass                                           # this Hyprland can't send keys: highlight, then Super+R
+    except KeysUnsupported:                            # this Hyprland can't send keys: highlights still work
+        no_keys = " (This Hyprland can't send keys, so pages and files need a highlight or a copy first.)"
+    else:
+        no_keys = ""
     _, what = clipboard_sources()
     write_json(ARMED, {"time": time.time(), "sig": clip_signature()})
-    notify(f"Nothing highlighted here. Press Super+R again within 5 seconds to read {what}.")
+    notify(f"Nothing highlighted here. Press Super+R again within 5 seconds to read {what}.{no_keys}")
     return []
 
 
@@ -1087,7 +1119,11 @@ VOICE_MENU = [("af_heart", "Heart (US, female)"), ("af_bella", "Bella (US, femal
 def pick(prompt, options, selected=None):
     """Omarchy's own menu (omarchy-menu-select); returns the chosen label, or "" if dismissed."""
     extra = ["--", "--selected", selected] if selected else []
-    r = subprocess.run(["omarchy-menu-select", prompt, *options, *extra], capture_output=True, text=True)
+    try:
+        r = subprocess.run(["omarchy-menu-select", prompt, *options, *extra], capture_output=True, text=True)
+    except FileNotFoundError:
+        raise Fail("The Read Aloud menu needs Omarchy's menu (omarchy-menu-select). "
+                   "Use the player window or read-aloud --help instead.")
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
@@ -1120,6 +1156,73 @@ def set_voice(voice):
     notify(f"Voice: {label}")
 
 
+# ---------------------------------------------------------------- --doctor and --version
+
+def version():
+    try:
+        return json.loads((BIN.parent / "manifest.json").read_text())["version"]
+    except (OSError, ValueError, KeyError):
+        return "unknown"
+
+
+MODEL_SHA = {"kokoro-v1.0.onnx": "beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a",
+             "voices-v1.0.bin": "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"}
+
+
+def is_our_bind(b):
+    """Lua binds show up with a number as their command, so Read Aloud's keys are known by their descriptions."""
+    return bool(re.search(r"read(ing)? aloud|read-aloud", f"{b.get('description', '')} {b.get('arg', '')}", re.I))
+
+
+def doctor(cfg):
+    """A pass/fail report that is safe to paste into a bug report: no text, titles, or your user name."""
+    import platform, shutil
+    home = str(Path.home())
+    clean = lambda t: str(t).replace(home, "~")
+    results = []
+    def check(name, ok, detail=""):
+        results.append(ok)
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}{'  (' + clean(detail) + ')' if detail else ''}")
+
+    hypr = json.loads(sh("hyprctl", "version", "-j") or "{}") if shutil.which("hyprctl") else {}
+    print(f"Read Aloud {version()} · Python {platform.python_version()} · Hyprland {hypr.get('tag', '?')} · "
+          f"{clean(BIN.parent)}")
+    missing = [c for c in ("mpv", "wl-paste", "wl-copy", "pdftotext", "pdfinfo", "notify-send", "hyprctl",
+                           "omarchy-menu-select") if not shutil.which(c)]
+    check("system commands", not missing, "missing: " + ", ".join(missing) if missing else "")
+    for name, digest in MODEL_SHA.items():
+        f = HOME / "models" / name
+        ok = f.exists() and hashlib.sha256(f.read_bytes()).hexdigest() == digest
+        check(f"voice file {name}", ok, "" if ok else "missing or damaged: run read-aloud-setup")
+    watching = "read-aloud-mark" in sh("pgrep", "-af", "wl-paste --primary --watch") or \
+               "--mark-selection" in sh("pgrep", "-af", "wl-paste --primary --watch")
+    check("highlight watcher running", watching, "" if watching else "enable the plugin: omarchy plugin enable "
+          "io.github.emostomper.read-aloud")
+    try:
+        binds = json.loads(sh("hyprctl", "binds", "-j") or "[]")
+    except json.JSONDecodeError:
+        binds = []
+    for mask, label, flag in ((64, "Super+R", "--context"), (65, "Super+Shift+R", "--stop"),
+                              (72, "Super+Alt+R", "--menu")):
+        on_key = [b for b in binds if b.get("key", "").upper() == "R" and b.get("modmask") == mask]
+        ours = [b for b in on_key if is_our_bind(b)]
+        check(f"{label} bound to Read Aloud", bool(ours) and len(on_key) == len(ours),
+              "not bound: run read-aloud-setup --keys" if not ours else
+              "also bound to something else" if len(on_key) > len(ours) else "")
+    keys = not sh("hyprctl", "eval", "if not hl.dsp.send_key_state then error('missing') end").startswith("error")
+    check("Hyprland can send keys (page and file grab)", keys, "" if keys else "highlights still work")
+    private = all(d.exists() and d.stat().st_mode & 0o077 == 0 for d in (RUN, STATE))
+    check("private runtime and state folders", private)
+    try:
+        start = time.time()
+        samples, _ = tts(cfg).create("Test.", voice=cfg["voice"], speed=1.0, lang=lang_for(cfg["voice"]))
+        check("speech engine", len(samples) > 0, f"voice {cfg['voice']}, {time.time() - start:.1f} s")
+    except Exception as e:
+        check("speech engine", False, type(e).__name__)
+    print("All checks passed." if all(results) else "Some checks failed; the hints above say what to do.")
+    return all(results)
+
+
 # ---------------------------------------------------------------- main
 
 def tidy_runtime():
@@ -1139,7 +1242,7 @@ def tidy_runtime():
 def main():
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("input", nargs="*")
-    for flag in ("player", "selection", "clipboard", "print", "stop", "context", "toggle", "auto", "pause", "faster",
+    for flag in ("doctor", "version", "player", "selection", "clipboard", "print", "stop", "context", "toggle", "auto", "pause", "faster",
                  "slower", "back", "forward", "status", "restart", "voices", "mark-selection", "help", "resume"):
         ap.add_argument(f"--{flag}", action="store_true")
     ap.add_argument("-h", action="store_true", dest="help")
@@ -1165,8 +1268,16 @@ def main():
 
     if a.help:
         print(__doc__); return
+    if a.version:
+        print(f"Read Aloud {version()}"); return
+    if a.doctor:
+        sys.exit(0 if doctor(cfg) else 1)
     if a.menu:
-        menu(cfg); return
+        try:
+            menu(cfg)
+        except Fail as e:
+            notify(str(e)); sys.exit(1)
+        return
     if a.set_voice:
         try:
             set_voice(a.set_voice)

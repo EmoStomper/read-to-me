@@ -84,7 +84,7 @@ def test_keys_rolled_back_on_hyprland_error(setup, monkeypatch):
 
 def test_keys_refused_when_super_r_is_taken(setup, monkeypatch):
     b = setup.BINDINGS; b.write_text("")
-    binds = json.dumps([{"modmask": 64, "key": "R", "arg": "rofi -show run", "description": "Run"}])
+    binds = json.dumps([{"modmask": 64, "key": "R", "arg": "17", "description": "Run launcher"}])
     monkeypatch.setattr(setup, "run", lambda *a, **k: type("R", (), {"stdout": binds if "binds" in a else ""})())
     setup.YES = True
     setup.add_keys()
@@ -94,3 +94,10 @@ def test_keys_refused_when_super_r_is_taken(setup, monkeypatch):
 def test_yes_never_answers_a_default_no(setup):
     setup.YES = True
     assert setup.ask("Delete your settings?", default=False) is False
+
+
+def test_old_read_aloud_keys_are_not_conflicts(setup, monkeypatch):
+    binds = json.dumps([{"modmask": 64, "key": "R", "arg": "248", "description": "Read aloud (selection / page / file)"},
+                        {"modmask": 65, "key": "R", "arg": "252", "description": "Stop reading aloud"}])
+    monkeypatch.setattr(setup, "run", lambda *a, **k: type("R", (), {"stdout": binds})())
+    assert setup.key_conflicts() == []

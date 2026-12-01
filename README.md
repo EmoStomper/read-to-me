@@ -12,7 +12,7 @@ Speech is made on your machine: no accounts, no cloud voices, no analytics. The 
 |---|---|
 | Highlight text anywhere, press **Super + R** | Just that text, once (stale highlights from other windows are ignored; middle-click paste still works) |
 | **Super + R** in a browser (Chromium, Chrome, Brave, Edge, Vivaldi, Firefox, Zen, LibreWolf) | The current tab's article: title, author and body only — no menus, ads, comments or reference lists |
-| **Super + R** in Nautilus | The selected file(s) |
+| **Super + R** in a file manager (Nautilus, Thunar, Nemo, Dolphin, PCManFM, Caja) | The selected file(s) |
 | **Super + R** anywhere else, nothing highlighted | Tells you what's on the clipboard (a link, files, or how many words, never the content) and reads it if you press **Super + R** again within 5 seconds |
 | Right-click a file → **Open With → Read Aloud** | PDF, EPUB, DOCX, Markdown, HTML, plain text |
 | Drop a file or link on the player, or **Ctrl + V** | That file or link |
@@ -106,10 +106,14 @@ show_player = true
 
 Troubleshooting: runs started from a hotkey log to `$XDG_RUNTIME_DIR/read-aloud/last.log`, and any error also shows as a notification.
 
+## Help and bugs
+
+Run `read-aloud --doctor` first: it checks the install and says what to fix. For bugs, open an issue with its output. Security problems: please report privately, see [SECURITY.md](SECURITY.md).
+
 ## Support
 
 Read Aloud is free and always will be. If it saves you time, you can [buy me a coffee on Ko-fi](https://ko-fi.com/emostomper). ☕
 
 ## Credits & licenses
 
-Read Aloud is MIT licensed. It installs (does not bundle) [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) (MIT) with the Kokoro-82M model (Apache-2.0) and phonemizer (GPL-3.0) and espeak-ng (GPL-3.0) for phonemes, [trafilatura](https://github.com/adbar/trafilatura) (Apache-2.0) for article extraction, onnxruntime (MIT), python-docx (MIT), EbookLib (AGPL-3.0), Beautiful Soup (MIT) and soundfile (BSD-3).
+Read Aloud is MIT licensed and bundles no third-party code. Setup installs [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0) through [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) (MIT), with phonemizer and espeak-ng (both GPL-3.0-or-later) for pronunciation, [trafilatura](https://github.com/adbar/trafilatura) (Apache-2.0) for articles, and a few more libraries. The full list with versions and licences is in [THIRD_PARTY.md](THIRD_PARTY.md).

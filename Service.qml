@@ -30,16 +30,22 @@ Item {
     onTriggered: watcher.running = true
   }
 
-  // First run: the speech engine isn't installed yet, so say how to finish setting up (once per shell start).
+  // Once per shell start: if setup hasn't run yet (1), or an update changed the packages it installs (2),
+  // say how to finish. Nothing is installed from here; setup always runs in a terminal the user opens.
   Process {
     id: check
-    command: ["sh", "-c", "test -x \"$1/venv/bin/python\" && test -f \"$1/models/kokoro-v1.0.onnx\"", "sh", root.appDir]
+    command: ["sh", "-c",
+      "test -x \"$1/venv/bin/python\" && test -f \"$1/models/kokoro-v1.0.onnx\" || exit 1; "
+      + "[ \"$(sha256sum < \"$2requirements.lock\" | cut -d' ' -f1)\" = \"$(cat \"$1/installed-lock.sha256\" 2>/dev/null)\" ] || exit 2",
+      "sh", root.appDir, root.pluginDir]
     running: true
     onExited: (code) => {
-      if (code !== 0)
-        Quickshell.execDetached(["notify-send", "-a", "Read Aloud", "-i", "audio-speakers", "--", "Read Aloud",
-          "One more step: run read-aloud-setup in a terminal (" + root.pluginDir + "bin/read-aloud-setup) to "
-          + "download the voice and add the Super+R keys."])
+      if (code === 0) return
+      var setup = root.pluginDir + "bin/read-aloud-setup"
+      Quickshell.execDetached(["notify-send", "-a", "Read Aloud", "-i", "audio-speakers", "--", "Read Aloud",
+        code === 1
+          ? "One more step: run " + setup + " in a terminal to download the voice and add the Super+R keys."
+          : "Read Aloud was updated. Run read-aloud-setup in a terminal to finish the update."])
     }
   }
 }

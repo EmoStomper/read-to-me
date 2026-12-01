@@ -1,0 +1,14 @@
+# Changelog
+
+The version lives in `manifest.json`. Each release is a git tag `vX.Y.Z` on the commit the marketplace verified.
+
+## 1.0.0 (unreleased)
+
+First public release as an Omarchy plugin.
+
+- **Super+R** reads what you're looking at: a fresh highlight, the browser tab's article, the files selected in a file manager, or (on a second press) the clipboard.
+- Safe by design: never clears or loses your clipboard; presses keys only in browsers and file managers, only in the window it checked; refuses password-manager clipboards; text is never opened as a file; Stop works while a document loads, with size and time limits.
+- Offline Kokoro speech on the CPU; PDF, EPUB, DOCX, Markdown, HTML and text; resume where you stopped; floating player that follows the Omarchy theme.
+- `read-aloud-setup`: hash-locked packages, checksum-verified voice, one keys line added only with your yes (backed up, rolled back on errors), migration from the old `install.sh`, `--uninstall`.
+- Super+Alt+R menu through Omarchy's own menu; `--set-voice`, `--doctor`, `--version`.
+- EPUB reading no longer uses EbookLib (AGPL); all dependencies and licences in `THIRD_PARTY.md`.

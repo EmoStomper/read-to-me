@@ -71,7 +71,8 @@ def run(*cmd, **kw):
 def preflight():
     missing = [c for c in ("mpv", "wl-paste", "wl-copy", "pdftotext", "pdfinfo", "notify-send", "uv", "hyprctl", "curl")
                if not shutil.which(c)]
-    if run("/usr/bin/python", "-c", "import gi; gi.require_version('Gtk', '4.0')").returncode:
+    system_python = "/usr/bin/python3" if Path("/usr/bin/python3").exists() else shutil.which("python3") or "python3"
+    if run(system_python, "-c", "import gi; gi.require_version('Gtk', '4.0')").returncode:
         missing.append("python-gobject + gtk4")
     if missing:
         print("Missing: " + ", ".join(missing))
@@ -91,9 +92,14 @@ def engine():
     APP.mkdir(parents=True, exist_ok=True)
     venv = APP / "venv"
     if not (venv / "bin/python").exists():
+        if run("uv", "python", "find", "3.12").returncode:
+            print("    uv will download Python 3.12 (about 30 MB) for Read Aloud's own environment. "
+                  "Your system Python is not changed.")
         subprocess.run(["uv", "venv", "-q", "--python", "3.12", str(venv)], check=True)
     subprocess.run(["uv", "pip", "install", "-q", "--require-hashes", "-r", str(PLUGIN / "requirements.lock")],
                    check=True, env={**os.environ, "VIRTUAL_ENV": str(venv)})
+    # lets the plugin's service notice when an update changes the packages and setup should run again
+    (APP / "installed-lock.sha256").write_text(sha256(PLUGIN / "requirements.lock") + "\n")
 
 
 def sha256(path):
@@ -273,12 +279,14 @@ def migrate():
         write(f, text)
     # the old highlight watcher, started by autostart.lua; the plugin's service runs its own
     run("pkill", "-f", r"wl-paste --primary --watch .*read-aloud --mark-selection")
+    run("hyprctl", "reload")
 
 
 # ---------------------------------------------------------------- keys: one managed line in bindings.lua
 
 def managed_line():
-    return f'pcall(dofile, "{PLUGIN / "hypr/read-aloud.lua"}") {MARK}'
+    path = str(PLUGIN / "hypr/read-aloud.lua").replace("\\", "\\\\").replace('"', '\\"')
+    return f'pcall(dofile, "{path}") {MARK}'
 
 
 def keys_present():
@@ -294,7 +302,7 @@ def key_conflicts():
     mods = {64: "SUPER + R", 65: "SUPER + SHIFT + R", 72: "SUPER + ALT + R"}
     return [f"{mods[b['modmask']]} → {b.get('description') or b.get('arg')}" for b in binds
             if b.get("key", "").upper() == "R" and b.get("modmask") in mods
-            and "read-aloud" not in b.get("arg", "") and "readaloud" not in b.get("arg", "")]
+            and not re.search(r"read(ing)? aloud|read-?aloud", f"{b.get('description', '')} {b.get('arg', '')}", re.I)]
 
 
 def config_errors():

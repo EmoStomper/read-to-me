@@ -1,7 +1,8 @@
 -- Read Aloud: keys and the player's window rule. Loaded by one line in ~/.config/hypr/bindings.lua that
 -- read-aloud-setup adds with your permission (read-aloud-setup --uninstall removes it). If the plugin is removed,
 -- that line fails quietly and nothing else changes.
-local read_aloud = os.getenv("HOME") .. "/.local/bin/read-aloud"
+-- Quoted for the shell, so a space in the home folder is fine.
+local read_aloud = "'" .. os.getenv("HOME") .. "/.local/bin/read-aloud'"
 
 -- Super+R: highlighted text > the browser tab's article > files selected in Nautilus > the clipboard (press twice).
 -- While reading, Super+R pauses and resumes.
