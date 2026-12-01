@@ -2,7 +2,12 @@
 # Read Aloud CLI. When launched from a hotkey/menu (no terminal), keep a log of the last runs.
 APP="${READ_ALOUD_HOME:-$HOME/.local/share/read-aloud}"
 if [ ! -t 2 ]; then
-  mkdir -p "${XDG_RUNTIME_DIR:-/tmp}/read-aloud"
-  exec "$APP/venv/bin/python" "$APP/read_aloud.py" "$@" 2>>"${XDG_RUNTIME_DIR:-/tmp}/read-aloud/last.log"
+  umask 077
+  RUN="${XDG_RUNTIME_DIR:-$HOME/.cache/read-aloud/run}/read-aloud"
+  mkdir -p "$RUN"
+  LOG="$RUN/last.log"
+  # keep the log small: start over once it passes 256 KB
+  if [ -f "$LOG" ] && [ "$(stat -c %s "$LOG")" -gt 262144 ]; then : > "$LOG"; fi
+  exec "$APP/venv/bin/python" "$APP/read_aloud.py" "$@" 2>>"$LOG"
 fi
 exec "$APP/venv/bin/python" "$APP/read_aloud.py" "$@"

@@ -1,0 +1,44 @@
+import pytest
+
+
+def test_text_naming_a_file_stays_text(ra, tmp_path):
+    secret = tmp_path / "config"; secret.write_text("Host secret-server")
+    assert ra.text_or_url(str(secret)) == ("text", str(secret))
+    title, blocks, _ = ra.load_source("text", str(secret), ra.load_config())
+    assert "secret-server" not in " ".join(t for _, t in blocks)
+
+
+def test_single_link_is_a_page(ra):
+    assert ra.text_or_url("  https://example.com/a  ") == ("url", "https://example.com/a")
+    assert ra.text_or_url("see https://example.com/a") [0] == "text"
+    assert ra.text_or_url("file:///etc/passwd")[0] == "text"
+
+
+def test_command_line_paths_are_files(ra, tmp_path):
+    f = tmp_path / "a.md"; f.write_text("# Hi\n\nThere.")
+    assert ra.classify_arg(str(f)) == ("file", str(f))
+    title, blocks, key = ra.load_source("file", str(f), ra.load_config())
+    assert ("heading", "Hi") in blocks and key == str(f.resolve())
+
+
+def test_huge_text_file_refused(ra, tmp_path, monkeypatch):
+    f = tmp_path / "big.txt"; f.write_text("x")
+    monkeypatch.setattr(ra, "MAX_TEXT_FILE", 0)
+    with pytest.raises(ra.Fail, match="too large"):
+        ra.load_source("file", str(f), ra.load_config())
+
+
+def test_zip_bomb_refused(ra, tmp_path, monkeypatch):
+    import zipfile
+    f = tmp_path / "bomb.docx"
+    with zipfile.ZipFile(f, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("word/document.xml", "0" * 2_000_000)
+    monkeypatch.setattr(ra, "MAX_ZIP_UNPACKED", 1_000_000)
+    with pytest.raises(ra.Fail, match="too large"):
+        ra.check_zip(f)
+
+
+def test_not_a_zip(ra, tmp_path):
+    f = tmp_path / "fake.epub"; f.write_text("nope")
+    with pytest.raises(ra.Fail, match="damaged"):
+        ra.check_zip(f)

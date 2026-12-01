@@ -2,9 +2,9 @@
 
   read-aloud https://example.com/article     article title + body only (menus/ads/comments dropped)
   read-aloud report.pdf notes.docx book.epub file.md file.txt   (several are read in order)
-  read-aloud "some text"                     or pipe text in:  echo hi | read-aloud
-  read-aloud --context                       what Super+R does: fresh highlight > Brave tab > Nautilus file
-                                             > clipboard; pauses/resumes if already reading
+  read-aloud --text "some text"              or pipe text in:  echo hi | read-aloud
+  read-aloud --context                       what Super+R does: fresh highlight > browser page > selected files
+                                             > clipboard (press twice); pauses/resumes if already reading
   read-aloud --clipboard | --selection       read the clipboard / the highlighted text
   read-aloud --print SRC                     only show the text that would be read
   read-aloud --out talk.wav SRC              save to .wav/.flac instead of playing
@@ -20,10 +20,19 @@ from pathlib import Path
 HOME = Path(os.environ.get("READ_ALOUD_HOME", Path.home() / ".local/share/read-aloud"))
 MODEL = HOME / "models" / "kokoro-v1.0.onnx"
 VOICES = HOME / "models" / "voices-v1.0.bin"
-RUN = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "read-aloud"
+RUN = (Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR")
+       else Path.home() / ".cache/read-aloud/run") / "read-aloud"        # never a shared /tmp
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "read-aloud"
 CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "read-aloud" / "config.toml"
 PIDFILE, SOCK, SESSION, SELFILE = RUN / "pid", RUN / "mpv.sock", RUN / "session.json", RUN / "selection.json"
+CONSUMED = RUN / "selection-consumed"                    # highlights marked before this time were already read
+ARMED = RUN / "armed.json"                               # first Super+R that would read the clipboard: {time, sig}
+FINISHED = RUN / "finished"                              # when the last reading ended on its own
+LOAD_TIMEOUT = 120                                       # seconds a document may take to open
+MAX_TEXT_FILE = 20 * 1024 * 1024                         # plain-text files larger than this are refused
+MAX_ZIP_UNPACKED = 200 * 1024 * 1024                     # DOCX/EPUB whose contents unpack larger are refused
+MAX_FETCH = 10 * 1024 * 1024                             # web pages larger than this are cut off
+KEEP_POSITIONS_DAYS, KEEP_POSITIONS_MAX = 90, 200
 POSITIONS = STATE / "positions.json"
 PENDING = RUN / "pending.json"                           # a jump that is still loading: {"gen", "idx", "paused"}
 READERS = RUN / "readers"                                # one file per live reader's process group
@@ -33,6 +42,21 @@ RATE = 24000
 DEFAULTS = {"voice": "af_heart", "speed": 1.0, "threads": 3, "announce_author": True, "skip_code": True,
             "resume": True, "selection_max_age": 600, "pdf_layout": False, "show_player": True}
 PAUSE = {"title": 0.8, "heading": 0.6, "para": 0.35, "item": 0.25, "chunk": 0.0}
+
+
+def write_json(path, obj, **kw):
+    """Atomic write: a reader never sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(obj, **kw))
+    os.replace(tmp, path)
+
+
+def private_dirs():
+    """Runtime and state files are for this user only."""
+    for d in (RUN, STATE):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
 
 
 def load_config():
@@ -53,11 +77,15 @@ def load_config():
 def notify(msg, title="Read Aloud"):
     print(msg, file=sys.stderr)
     if not sys.stderr.isatty():
-        subprocess.run(["notify-send", "-a", "Read Aloud", "-i", "audio-speakers", title, msg], check=False)
+        subprocess.run(["notify-send", "-a", "Read Aloud", "-i", "audio-speakers", "--", title, msg], check=False)
 
 
 class Fail(Exception):
     pass
+
+
+class TooSlow(BaseException):
+    """Raised by the load watchdog; a BaseException so library code's `except Exception` can't swallow it."""
 
 
 # ---------------------------------------------------------------- extraction -> (title, [(kind, text)])
@@ -72,13 +100,26 @@ BLOCKED = re.compile(r"just a moment|enable javascript|verify you are (a )?human
                      r"are you a robot|captcha|subscribe to (continue|read)", re.I)
 
 
+def fetch_config():
+    from trafilatura.settings import use_config
+    c = use_config()
+    c.set("DEFAULT", "INSECURE_SSL_FALLBACK", "off")     # a bad certificate is a failure, never a retry without checks
+    c.set("DEFAULT", "MAX_FILE_SIZE", str(MAX_FETCH))
+    c.set("DEFAULT", "DOWNLOAD_TIMEOUT", "20")
+    return c
+
+
 def fetch(url):
     import trafilatura, urllib.request
-    html = trafilatura.fetch_url(url)
+    html = trafilatura.fetch_url(url, config=fetch_config())
     if not html:
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en"})
-            html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", "ignore")
+            deadline, data = time.time() + 30, b""
+            with urllib.request.urlopen(req, timeout=20) as r:          # certificates are checked by default
+                while len(data) < MAX_FETCH and time.time() < deadline and (part := r.read(65536)):
+                    data += part
+            html = data[:MAX_FETCH].decode("utf-8", "ignore")
         except Exception:
             html = None
     if not html:
@@ -111,6 +152,7 @@ def from_url(url, cfg):
     if author and cfg["announce_author"]:
         blocks.append(("para", f"By {author}."))
     main = root.find("main") if root.find("main") is not None else root
+    parents = {c: p for p in main.iter() for c in p}
     for el in main.iter():
         tag = el.tag
         if tag in ("head",):
@@ -118,7 +160,7 @@ def from_url(url, cfg):
             if END_SECTIONS.match(h):
                 break                                    # References / External links / See also ...
             blocks.append(("heading", h))
-        elif tag == "p" and not _inside(main, el, ("item", "quote", "cell")):
+        elif tag == "p" and not _inside(parents, el, ("item", "quote", "cell")):
             t = "".join(el.itertext())
             if not CITATION.search(t):
                 blocks.append(("para", t))
@@ -139,8 +181,7 @@ def from_url(url, cfg):
     return title, blocks
 
 
-def _inside(root, el, tags):
-    parents = {c: p for p in root.iter() for c in p}
+def _inside(parents, el, tags):
     p = parents.get(el)
     while p is not None:
         if p.tag in tags:
@@ -150,8 +191,11 @@ def _inside(root, el, tags):
 
 
 def from_pdf(p, cfg):
-    args = ["pdftotext", "-enc", "UTF-8"] + (["-layout"] if cfg["pdf_layout"] else []) + [str(p), "-"]
-    out = subprocess.run(args, capture_output=True, text=True).stdout
+    args = ["pdftotext", "-enc", "UTF-8"] + (["-layout"] if cfg["pdf_layout"] else []) + [str(p.resolve()), "-"]
+    try:
+        out = subprocess.run(args, capture_output=True, text=True, timeout=60).stdout
+    except subprocess.TimeoutExpired:
+        raise Fail("This PDF took too long to open.")
     pages = [pg.split("\n") for pg in out.split("\f")]
     if not out.strip():
         raise Fail("This PDF has no text layer (it's a scan), so it can't be read aloud.")
@@ -173,13 +217,28 @@ def from_pdf(p, cfg):
                 continue
             keep.append(l)
         keep.append("")
-    info = subprocess.run(["pdfinfo", str(p)], capture_output=True, text=True).stdout
+    try:
+        info = subprocess.run(["pdfinfo", str(p.resolve())], capture_output=True, text=True, timeout=20).stdout
+    except subprocess.TimeoutExpired:
+        info = ""
     m = re.search(r"^Title:\s*(.+)$", info, re.M)
     title = m.group(1).strip() if m and m.group(1).strip().lower() not in ("", "untitled", "output") else p.stem
     return title, text_blocks("\n".join(keep))
 
 
+def check_zip(p):
+    """DOCX and EPUB are zip files: refuse ones that unpack to something huge before opening them."""
+    import zipfile
+    try:
+        with zipfile.ZipFile(p) as z:
+            if sum(i.file_size for i in z.infolist()) > MAX_ZIP_UNPACKED:
+                raise Fail(f"{p.name} is too large to read aloud.")
+    except zipfile.BadZipFile:
+        raise Fail(f"{p.name} is damaged or not really a {p.suffix[1:].upper()} file.")
+
+
 def from_docx(p, cfg):
+    check_zip(p)
     import docx
     blocks = []
     for par in docx.Document(str(p)).paragraphs:
@@ -193,6 +252,7 @@ def from_docx(p, cfg):
 
 
 def from_epub(p, cfg):
+    check_zip(p)
     import ebooklib
     from ebooklib import epub
     from bs4 import BeautifulSoup
@@ -269,19 +329,39 @@ def as_file(src):
         return None
 
 
-def load_source(src, cfg):
-    """Returns (title, blocks, key)."""
-    if re.match(r"^https?://\S+$", src):
+URL = re.compile(r"^https?://\S+$")
+
+
+def text_or_url(s):
+    """Text that is exactly one web link is that page; any other text is read as written (never as a file)."""
+    s = s.strip()
+    return ("url", s) if URL.match(s) else ("text", s)
+
+
+def classify_arg(s):
+    """Command-line arguments: the user typed them, so a path means that file."""
+    if URL.match(s.strip()):
+        return ("url", s.strip())
+    return ("file", str(as_file(s))) if as_file(s) else ("text", s)
+
+
+def load_source(kind, src, cfg):
+    """(kind, value) -> (title, blocks, key). kind is "url", "file" or "text"."""
+    if kind == "url":
         title, blocks = from_url(src, cfg)
         return title, blocks, src
-    p = as_file(src)
-    if p:
+    if kind == "file":
+        p = Path(src).expanduser()
+        if not p.is_file():
+            raise Fail(f"Can't open {p.name}: it isn't a readable file.")
         ext = p.suffix.lower()
         f = {".pdf": from_pdf, ".docx": from_docx, ".epub": from_epub, ".html": from_html_file,
              ".htm": from_html_file}.get(ext)
         if f:
             title, blocks = f(p, cfg)
         else:
+            if p.stat().st_size > MAX_TEXT_FILE:
+                raise Fail(f"{p.name} is too large to read aloud.")
             text = p.read_text(errors="ignore")
             title, blocks = p.stem, (from_markdown(text) if ext in (".md", ".markdown") else text_blocks(text))
         return title, blocks, str(p.resolve())
@@ -294,6 +374,10 @@ def sh(*cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw).stdout
 
 
+def sh_bytes(*cmd):
+    return subprocess.run(cmd, capture_output=True).stdout
+
+
 def active_window():
     try:
         return json.loads(sh("hyprctl", "activewindow", "-j") or "{}")
@@ -301,34 +385,174 @@ def active_window():
         return {}
 
 
-def send_shortcut(mods, key):
-    # Hyprland-native key send: unlike wtype, the physically held SUPER does not merge into the chord.
-    for state in ("down", "up"):
-        sh("hyprctl", "eval", f'hl.dispatch(hl.dsp.send_key_state({{ mods = "{mods}", key = "{key}", state = "{state}" }}))')
-        time.sleep(0.05)
+# Synthetic keys go only where Ctrl+C means "copy": browsers (Omarchy's own browser tags) and file managers.
+# Terminals, IDEs, VM and remote-desktop viewers, games and unknown apps never get keys; highlight there instead.
+BROWSER_TAGS = {"chromium-based-browser", "firefox-based-browser"}
+FILE_MANAGERS = {"org.gnome.Nautilus"}
+WEB_CONSOLES = re.compile(r"ttyd|proxmox|jupyter|cockpit|code-server|novnc|guacamole|devtools|cloud shell|"
+                          r"web terminal|webssh", re.I)
+KEY_NAME = re.compile(r"^[A-Za-z0-9]*$")
+
+
+class FocusChanged(Exception):
+    pass
+
+
+class KeysUnsupported(Exception):
+    pass
+
+
+def window_tags(win):
+    return {t.rstrip("*") for t in win.get("tags", [])}
+
+
+def is_browser(win):
+    return bool(window_tags(win) & BROWSER_TAGS)
+
+
+def is_file_manager(win):
+    return win.get("class", "") in FILE_MANAGERS
+
+
+def keys_allowed(win):
+    if is_file_manager(win):
+        return True
+    return is_browser(win) and not WEB_CONSOLES.search(win.get("title", ""))
+
+
+def send_shortcut(mods, key, win):
+    """Press a shortcut in the window we checked, and only that one. Hyprland itself releases the key 50 ms
+    later (as Omarchy's own clipboard bindings do), so it can't stay stuck if this process dies."""
+    assert KEY_NAME.match(mods) and KEY_NAME.match(key)
+    if active_window().get("address") != win.get("address"):
+        raise FocusChanged
+    k = f'{{ mods = "{mods}", key = "{key}", state = "%s" }}'
+    lua = (f"hl.dispatch(hl.dsp.send_key_state({k % 'down'})) "
+           f"hl.timer(function() hl.dispatch(hl.dsp.send_key_state({k % 'up'})) end, "
+           f'{{ timeout = 50, type = "oneshot" }})')
+    if sh("hyprctl", "eval", lua).strip().startswith("error"):
+        raise KeysUnsupported
 
 
 def wait_for_release(timeout=1.5):
     time.sleep(0.25)                                  # let the user lift Super+R
 
 
-def grab_via_clipboard(steps, mime=None):
-    """Run key steps that copy something, read it, then restore the previous text clipboard."""
-    types = sh("wl-paste", "--list-types").split()
-    saved = sh("wl-paste", "--no-newline") if any(t.startswith("text/") for t in types) else None
-    sh("wl-copy", "--clear")
-    for mods, key, delay in steps:
-        send_shortcut(mods, key); time.sleep(delay)
-    got = ""
-    for _ in range(10):
-        got = sh("wl-paste", "--no-newline", *(["--type", mime] if mime else []))
-        if got.strip() and got.strip() != "Nothing is copied":
-            break
-        got = ""
-        time.sleep(0.05)
-    if saved is not None:
-        subprocess.run(["wl-copy"], input=saved, text=True)
-    return got.strip()
+def clip_types(primary=False):
+    return sh("wl-paste", "--list-types", *(["--primary"] if primary else [])).split()
+
+
+def has_text(types):
+    return any(t.startswith("text/plain") or t in ("UTF8_STRING", "STRING", "TEXT") for t in types)
+
+
+def clip_signature(types=None):
+    """Changes whenever anything new is copied. Binary content is not read for this."""
+    types = clip_types() if types is None else types
+    digest = hashlib.sha256(sh_bytes("wl-paste", "--no-newline", "--type", "text")).hexdigest() if has_text(types) else ""
+    return [sorted(types), digest]
+
+
+def clip_save(types):
+    """What is on the clipboard now, in a form that can be put back: (mime or "text", bytes) or None."""
+    if "text/uri-list" in types:
+        return "text/uri-list", sh_bytes("wl-paste", "--type", "text/uri-list")
+    images = [t for t in types if t.startswith("image/")]
+    if images and not has_text(types):
+        data = sh_bytes("wl-paste", "--type", images[0])
+        return (images[0], data) if len(data) <= 64 * 1024 * 1024 else None
+    if has_text(types):
+        return "text", sh_bytes("wl-paste", "--no-newline", "--type", "text")
+    return None
+
+
+def clip_restore(saved):
+    """Put the earlier clipboard back. Marked sensitive so clipboard history doesn't record it a second time."""
+    if not saved:
+        return
+    mime, data = saved
+    subprocess.run(["wl-copy", "--sensitive", *([] if mime == "text" else ["--type", mime])], input=data)
+    try:
+        write_json(RUN / "restored.json", clip_signature())
+    except Exception:
+        pass
+
+
+def is_private(types):
+    """The clipboard came from a password manager (or anything else marked sensitive), and not from our restore."""
+    if "x-kde-passwordManagerHint" not in types:
+        return False
+    try:
+        return json.loads((RUN / "restored.json").read_text()) != clip_signature(types)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return True
+
+
+def grab_via_clipboard(win, steps, mime=None):
+    """Press keys that copy something, read what they copied, then put the earlier clipboard back.
+    The clipboard is never cleared: if nothing new was copied, it is left exactly as it was."""
+    types = clip_types()
+    before, saved = clip_signature(types), clip_save(types)
+    changed, sent, got = False, False, b""
+    try:
+        for mods, key, delay in steps:
+            sent = True
+            send_shortcut(mods, key, win); time.sleep(delay)
+        deadline = time.time() + 0.5
+        while time.time() < deadline:
+            if clip_signature() != before:
+                changed = True
+                break
+            time.sleep(0.05)
+        if changed:
+            now = clip_types()
+            if mime is None and has_text(now):
+                got = sh_bytes("wl-paste", "--no-newline", "--type", "text")
+            elif mime in now:
+                got = sh_bytes("wl-paste", "--no-newline", "--type", mime)
+    finally:
+        if sent and not changed:
+            try:
+                changed = clip_signature() != before
+            except Exception:
+                changed = True                         # can't tell what happened: put the old clipboard back
+        if changed:
+            clip_restore(saved)
+    return got.decode("utf-8", "ignore").strip()
+
+
+def uri_files(uris):
+    from urllib.parse import unquote, urlparse
+    return [unquote(urlparse(u.strip()).path) for u in uris.splitlines() if u.strip().startswith("file://")]
+
+
+def clipboard_sources():
+    """What the clipboard holds, as (sources, short description). Never describes the content itself."""
+    types = clip_types()
+    if not types:
+        raise Fail("Nothing to read. Highlight text, or copy a link or file, then press Super+R.")
+    if is_private(types):
+        raise Fail("The clipboard is marked private (a password manager copied it), so it won't be read.")
+    if "text/uri-list" in types:
+        files = uri_files(sh("wl-paste", "--type", "text/uri-list"))
+        if files:
+            return [("file", f) for f in files], f"{len(files)} copied file{'s' if len(files) > 1 else ''}"
+    text = sh("wl-paste", "--no-newline").strip() if has_text(types) else ""
+    if not text:
+        raise Fail("The clipboard has nothing that can be read aloud.")
+    kind, value = text_or_url(text)
+    if kind == "url":
+        from urllib.parse import urlparse
+        return [(kind, value)], f"the link to {urlparse(value).hostname}"
+    words = len(text.split())
+    return [(kind, value)], f"the clipboard ({words} word{'s' if words != 1 else ''})"
+
+
+def consumed_time():
+    try:
+        return float(CONSUMED.read_text())
+    except (FileNotFoundError, ValueError):
+        return 0.0
 
 
 def fresh_selection(cfg, win):
@@ -343,7 +567,10 @@ def fresh_selection(cfg, win):
     try:
         meta = json.loads(SELFILE.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
-        return sel                                     # no watcher running: old behaviour
+        sh("wl-copy", "--primary", "--clear")         # no watcher running: clear it so it isn't read twice
+        return sel
+    if meta.get("time", 0) <= consumed_time():
+        return ""                                      # already read; middle-click paste still has it
     if time.time() - meta.get("time", 0) > cfg["selection_max_age"]:
         return ""
     if meta.get("address") and win.get("address") and meta["address"] != win["address"]:
@@ -353,52 +580,70 @@ def fresh_selection(cfg, win):
 
 def mark_selection():
     sys.stdin.read() if not sys.stdin.isatty() else None
-    RUN.mkdir(parents=True, exist_ok=True)
-    SELFILE.write_text(json.dumps({"time": time.time(), "address": active_window().get("address")}))
+    write_json(SELFILE, {"time": time.time(), "address": active_window().get("address")})
 
 
-TERMINALS = {"foot", "Alacritty", "alacritty", "kitty", "com.mitchellh.ghostty", "org.wezfurlong.wezterm",
-             "org.gnome.Console", "org.gnome.Ptyxis", "xterm", "konsole"}
+def armed_for_clipboard():
+    """A first Super+R offered the clipboard less than 6 s ago, and the clipboard hasn't changed since."""
+    try:
+        armed = json.loads(ARMED.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return False
+    ARMED.unlink(missing_ok=True)
+    return time.time() - armed.get("time", 0) < 6 and armed.get("sig") == clip_signature()
 
 
-def is_terminal(win):
-    tags = [t.rstrip("*") for t in win.get("tags", [])]
-    return "terminal" in tags or win.get("class", "") in TERMINALS
+def just_finished():
+    try:
+        return time.time() - FINISHED.stat().st_mtime < 2
+    except FileNotFoundError:
+        return False
 
 
 def context_source(cfg):
+    """What Super+R should read: a list of (kind, value), [] when there is nothing to do (the user was told why),
+    or None to pause/resume. Order: fresh highlight > copy in a browser/file manager > the browser tab's page >
+    the clipboard, which needs a second press."""
+    RUN.mkdir(parents=True, exist_ok=True)
+    lock = open(RUN / "context.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return []                                      # a press a moment ago is still working
     win = active_window()
-    cls = win.get("class", "")
     sel = fresh_selection(cfg, win)
     if sel:
-        sh("wl-copy", "--primary", "--clear")
-        return sel
+        CONSUMED.write_text(str(time.time()))
+        return [text_or_url(sel)]
     if is_playing():
-        return None                                    # caller toggles pause
+        return None
+    if just_finished():
+        notify("Finished reading."); return []
+    if armed_for_clipboard():
+        return clipboard_sources()[0]
     wait_for_release()
-    if cls == "org.gnome.Nautilus":
-        uris = grab_via_clipboard([("CTRL", "C", 0.15)], mime="text/uri-list")
-        from urllib.parse import unquote, urlparse
-        files = [unquote(urlparse(u.strip()).path) for u in uris.splitlines() if u.startswith("file://")]
-        if files:
-            return files
-    if not is_terminal(win):
-        # copy whatever is highlighted in the focused app (works where primary selection doesn't, e.g. iframes)
-        copied = grab_via_clipboard([("CTRL", "C", 0.15)])
-        if copied and copied != "Nothing is copied":
-            return copied
-    if cls == "brave-browser":
-        url = grab_via_clipboard([("CTRL", "L", 0.12), ("CTRL", "C", 0.12), ("", "Escape", 0.05)])
-        if re.match(r"^https?://\S+$", url):
-            return url
-    types = sh("wl-paste", "--list-types").split()
-    if "text/uri-list" in types:
-        from urllib.parse import unquote, urlparse
-        files = [unquote(urlparse(u.strip()).path) for u in sh("wl-paste", "--type", "text/uri-list").splitlines()
-                 if u.startswith("file://")]
-        if files:
-            return files
-    return sh("wl-paste", "--no-newline").strip()
+    try:
+        if keys_allowed(win):
+            if is_file_manager(win):
+                files = uri_files(grab_via_clipboard(win, [("CTRL", "C", 0.15)], mime="text/uri-list"))
+                if files:
+                    return [("file", f) for f in files]
+            # copy what is highlighted in the page (works where the primary selection doesn't, e.g. iframes)
+            copied = grab_via_clipboard(win, [("CTRL", "C", 0.15)])
+            if copied:
+                return [text_or_url(copied)]
+            if is_browser(win):
+                url = grab_via_clipboard(win, [("CTRL", "L", 0.12), ("CTRL", "C", 0.12), ("", "Escape", 0.05)])
+                if URL.match(url):
+                    return [("url", url)]
+    except FocusChanged:
+        notify("The window changed while Read Aloud was looking at it. Press Super+R again."); return []
+    except KeysUnsupported:
+        pass                                           # this Hyprland can't send keys: highlight, then Super+R
+    _, what = clipboard_sources()
+    write_json(ARMED, {"time": time.time(), "sig": clip_signature()})
+    notify(f"Nothing highlighted here. Press Super+R again within 5 seconds to read {what}.")
+    return []
 
 
 # ---------------------------------------------------------------- chunking
@@ -461,10 +706,19 @@ def mpv_cmd(*command):
         return None
 
 
+def is_ours(pg):
+    """The process group still belongs to a Read Aloud reader (a stale pid may have been reused by anything)."""
+    try:
+        return b"read_aloud" in Path(f"/proc/{pg}/cmdline").read_bytes()
+    except OSError:
+        return False
+
+
 def is_playing():
     try:
-        os.killpg(int(PIDFILE.read_text()), 0)
-        return SOCK.exists()
+        pg = int(PIDFILE.read_text())
+        os.killpg(pg, 0)
+        return is_ours(pg) and SOCK.exists()
     except (FileNotFoundError, ValueError, ProcessLookupError, PermissionError):
         return False
 
@@ -494,18 +748,30 @@ def save_position(sess=None):
         return                                           # mpv already gone: keep the last good save
     pos = load_positions()
     if idx + 1 >= sess.get("total", 0):
-        pos.pop(sess["key"], None)
+        pos.pop(pkey(sess["key"]), None)
     else:
-        pos[sess["key"]] = {"chunk": idx, "total": sess.get("total"), "title": sess.get("title"), "time": time.time()}
-    STATE.mkdir(parents=True, exist_ok=True)
-    POSITIONS.write_text(json.dumps(pos, indent=1))
+        pos[pkey(sess["key"])] = {"chunk": idx, "total": sess.get("total"), "time": time.time()}
+    save_positions(pos)
+
+
+def pkey(key):
+    """Saved positions are keyed by a hash, so the file doesn't list every path and link ever read."""
+    return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
 def load_positions():
     try:
-        return json.loads(POSITIONS.read_text())
+        pos = json.loads(POSITIONS.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return {}
+    return {(k if re.fullmatch(r"[0-9a-f]{32}", k) else pkey(k)): {x: y for x, y in v.items() if x != "title"}
+            for k, v in pos.items() if isinstance(v, dict)}            # older files: plain keys and titles
+
+
+def save_positions(pos):
+    cutoff = time.time() - KEEP_POSITIONS_DAYS * 86400
+    keep = sorted(((k, v) for k, v in pos.items() if v.get("time", 0) > cutoff), key=lambda kv: -kv[1]["time"])
+    write_json(POSITIONS, dict(keep[:KEEP_POSITIONS_MAX]), indent=1)
 
 
 def group_alive(pg):
@@ -539,7 +805,7 @@ def stop_existing(save=True):
     if READERS.is_dir():
         groups |= {int(f.name) for f in READERS.iterdir() if f.name.isdigit()}
     groups.discard(me)
-    alive = [g for g in groups if group_alive(g)]
+    alive = [g for g in groups if group_alive(g) and is_ours(g)]
     if alive and save and is_playing():
         save_position()
     for g in alive:
@@ -635,12 +901,12 @@ def stop_all():
 def toggle_pause():
     p = pending()
     if p and not p.get("started"):                       # still loading: remember it for when audio starts
-        p["paused"] = not p.get("paused"); PENDING.write_text(json.dumps(p)); return
+        p["paused"] = not p.get("paused"); write_json(PENDING, p); return
     if not is_playing():
         notify("Not reading anything."); return
     mpv_cmd("cycle", "pause")
     if p:                                                # loading, mpv already up: keep the player's view in step
-        p["paused"] = bool(mpv_cmd("get_property", "pause")); PENDING.write_text(json.dumps(p))
+        p["paused"] = bool(mpv_cmd("get_property", "pause")); write_json(PENDING, p)
 
 
 def seek(n, cfg):
@@ -663,8 +929,8 @@ def seek(n, cfg):
         paused = prev["paused"] if prev and not prev.get("started") else bool(mpv_cmd("get_property", "pause"))
     else:
         paused = prev["paused"] if prev else False
-    PENDING.write_text(json.dumps({"gen": gen, "idx": n, "paused": paused, "time": time.time()}))
-    speak(rp["title"], chunks, rp["key"], cfg, start=n, gen=gen)
+    write_json(PENDING, {"gen": gen, "idx": n, "paused": paused, "time": time.time()})
+    speak(rp["title"], chunks, rp["key"], cfg, start=n, gen=gen, sources=rp.get("sources"))
 
 
 def resume(cfg):
@@ -672,7 +938,7 @@ def resume(cfg):
         key = json.loads(REPLAY.read_text())["key"]
     except (FileNotFoundError, json.JSONDecodeError, KeyError):
         notify("Nothing to resume."); return
-    seek(load_positions().get(key, {}).get("chunk", 0), cfg)
+    seek(load_positions().get(pkey(key), {}).get("chunk", 0), cfg)
 
 
 def status():
@@ -700,7 +966,9 @@ def tts(cfg):
 
 def open_player(auto=False):
     """Open the floating player (single instance: a second call just raises the existing window)."""
-    subprocess.Popen([str(Path.home() / ".local/bin/read-aloud-gui")] + (["--auto"] if auto else []),
+    import shutil
+    gui = shutil.which("read-aloud-gui") or str(Path.home() / ".local/bin/read-aloud-gui")
+    subprocess.Popen([gui] + (["--auto"] if auto else []),
                      start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -708,11 +976,20 @@ def lang_for(voice):
     return "en-gb" if voice[:1] == "b" else "en-us"
 
 
-def speak(title, chunks, key, cfg, restart=False, start=None, gen=None):
+def register_reader():
+    """Join our own process group and list it, so Stop reaches this reader while it is still loading."""
+    try:
+        os.setpgrp()
+    except PermissionError:                              # already a group/session leader (launched by the player)
+        pass
+    READERS.mkdir(parents=True, exist_ok=True); (READERS / str(os.getpgrp())).touch()
+
+
+def speak(title, chunks, key, cfg, restart=False, start=None, gen=None, sources=None):
     import numpy as np
     first = start or 0
     if start is None and cfg["resume"] and not restart and key:
-        saved = load_positions().get(key)
+        saved = load_positions().get(pkey(key))
         if saved and 0 < saved.get("chunk", 0) < len(chunks) - 1:
             first = saved["chunk"]
             notify(f"Resuming at {100 * first // len(chunks)}%  (Super+Alt+R → Restart to start over)")
@@ -722,13 +999,9 @@ def speak(title, chunks, key, cfg, restart=False, start=None, gen=None):
         if gen is not None and read_gen() != gen:
             return                                       # a newer jump or a Stop came in while we waited
         stop_existing()
-        try:
-            os.setpgrp()
-        except PermissionError:                          # already a group/session leader (launched by the player)
-            pass
+        register_reader()
         os.nice(5)
         PIDFILE.write_text(str(os.getpgrp()))
-        READERS.mkdir(parents=True, exist_ok=True); (READERS / str(os.getpgrp())).touch()
     paused = bool((pending() or {}).get("paused")) if gen is not None else False
     try:
         speed = float((STATE / "speed").read_text())
@@ -751,11 +1024,13 @@ def speak(title, chunks, key, cfg, restart=False, start=None, gen=None):
     if gen is not None and (p := pending()) and p.get("gen") == gen:
         if bool(p.get("paused")) != paused:              # pause pressed in the last instant: follow it
             time.sleep(0.2); mpv_cmd("set_property", "pause", bool(p.get("paused")))
-        p["started"] = True; PENDING.write_text(json.dumps(p))
-    sess = {"title": title, "key": key, "first": first, "total": len(chunks), "starts": [], "loading": True}
-    (RUN / "chunks.json").write_text(json.dumps([c for c, _ in chunks]))
-    REPLAY.write_text(json.dumps({"title": title, "key": key, "chunks": chunks}))
-    SESSION.write_text(json.dumps(sess))
+        p["started"] = True; write_json(PENDING, p)
+    sess = {"title": title, "key": key, "first": first, "total": len(chunks), "starts": [], "loading": True,
+            "sources": sources}
+    write_json(RUN / "chunks.json", [c for c, _ in chunks])
+    write_json(REPLAY, {"title": title, "key": key, "pkey": pkey(key), "chunks": chunks, "sources": sources})
+    write_json(SESSION, sess)
+    ARMED.unlink(missing_ok=True)
     if cfg["show_player"]:
         open_player(auto=True)
     model = tts(cfg)
@@ -782,14 +1057,14 @@ def speak(title, chunks, key, cfg, restart=False, start=None, gen=None):
     try:
         while (buf := q.get()) is not None:
             sess["starts"].append(round(t, 3)); sess["loading"] = False
-            SESSION.write_text(json.dumps(sess))
+            write_json(SESSION, sess)
             if len(sess["starts"]) == 1 and gen is not None:
                 clear_pending(gen)
             t += len(buf) / RATE
             mpv.stdin.write(buf.tobytes()); mpv.stdin.flush()
         mpv.stdin.close(); mpv.wait()
-        p = load_positions(); p.pop(key, None)
-        STATE.mkdir(parents=True, exist_ok=True); POSITIONS.write_text(json.dumps(p, indent=1))
+        p = load_positions(); p.pop(pkey(key), None); save_positions(p)
+        FINISHED.touch()
     except (BrokenPipeError, KeyboardInterrupt):
         save_position(sess)
     finally:
@@ -799,6 +1074,20 @@ def speak(title, chunks, key, cfg, restart=False, start=None, gen=None):
 
 # ---------------------------------------------------------------- main
 
+def tidy_runtime():
+    """Leftover text from a reading more than 2 hours ago (the player's resume window) is removed."""
+    try:
+        if time.time() - REPLAY.stat().st_mtime > 2 * 3600 and not is_playing():
+            for f in (REPLAY, RUN / "chunks.json"):
+                f.unlink(missing_ok=True)
+    except FileNotFoundError:
+        pass
+    for d in (RUN, STATE):
+        for f in d.iterdir():
+            if f.is_file() and f.stat().st_mode & 0o077:
+                os.chmod(f, 0o600)
+
+
 def main():
     ap = argparse.ArgumentParser(add_help=False)
     ap.add_argument("input", nargs="*")
@@ -807,10 +1096,14 @@ def main():
         ap.add_argument(f"--{flag}", action="store_true")
     ap.add_argument("-h", action="store_true", dest="help")
     ap.add_argument("--out")
+    ap.add_argument("--text", help="read this text (a single link is read as that page; never opened as a file)")
     ap.add_argument("--seek", type=int)
     ap.add_argument("--voice")
     ap.add_argument("--speed", type=float)
     a = ap.parse_args()
+    os.umask(0o077)
+    private_dirs()
+    tidy_runtime()
     from urllib.parse import unquote, urlparse
     a.input = [unquote(urlparse(x).path) if x.startswith("file://") else x for x in a.input]
     cfg = load_config()
@@ -844,50 +1137,60 @@ def main():
         print("\n".join(sorted(tts(cfg).get_voices()))); return
     if a.restart and not a.input and not (a.context or a.toggle or a.auto):
         sess = session()
-        if sess.get("key"):
-            p = load_positions(); p.pop(sess["key"], None)
-            STATE.mkdir(parents=True, exist_ok=True); POSITIONS.write_text(json.dumps(p))
-            src = sess["key"]
-            if src.startswith("text:"):
-                notify("Can't restart pasted text; read it again."); return
-            stop_existing(save=False)
-            a.input = [src]
-        else:
+        if not sess.get("key"):
             notify("Nothing to restart."); return
+        p = load_positions(); p.pop(pkey(sess["key"]), None); save_positions(p)
+        restart_sources = [tuple(x) for x in sess.get("sources") or []]
+        if not restart_sources or any(k == "text" for k, _ in restart_sources):
+            notify("Can't restart pasted text; read it again."); return
+        stop_existing(save=False)
 
     try:
-        if a.context or a.toggle or a.auto:
-            src = context_source(cfg)
-            if src is None:
+        if a.restart and not a.input and not (a.context or a.toggle or a.auto):
+            sources = restart_sources
+        elif a.context or a.toggle or a.auto:
+            sources = context_source(cfg)
+            if sources is None:
                 toggle_pause(); return
-            sources = src if isinstance(src, list) else [src]
-        elif a.selection or a.clipboard:
-            sources = [sh("wl-paste", "--no-newline", *(["--primary"] if a.selection else [])).strip()]
+            if not sources:
+                return                                   # nothing to do; the user was told why
+        elif a.clipboard:
+            sources = clipboard_sources()[0]
+        elif a.selection:
+            sources = [text_or_url(sh("wl-paste", "--primary", "--no-newline"))]
+        elif a.text is not None:
+            sources = [text_or_url(a.text)]
         elif a.input:
-            # several files/URLs: read each in turn; otherwise all words are one text
-            if all(re.match(r"^https?://", s) or as_file(s) for s in a.input):
-                sources = a.input
-            else:
-                sources = [" ".join(a.input)]
+            # several files/links: read each in turn; otherwise all the words are one text
+            typed = [classify_arg(s) for s in a.input]
+            sources = typed if all(k != "text" for k, _ in typed) else [("text", " ".join(a.input))]
         elif not sys.stdin.isatty():
-            sources = [sys.stdin.read()]
+            sources = [("text", sys.stdin.read())]
         else:
             print(__doc__); return
-        sources = [s for s in sources if s and s.strip()]
+        sources = [(k, v.strip()) for k, v in sources if v and v.strip()]
         if not sources:
             raise Fail("Nothing to read. Highlight text, or copy a link or file, then press Super+R.")
 
+        if not (a.print or a.out):
+            register_reader()                            # Stop works from here on, even while loading
+        def too_slow(*_):
+            raise TooSlow
+        signal.signal(signal.SIGALRM, too_slow); signal.alarm(LOAD_TIMEOUT)
         title, chunks, keys = None, [], []
-        for s in sources:
-            t, blocks, key = load_source(s.strip(), cfg)
+        for kind, value in sources:
+            t, blocks, key = load_source(kind, value, cfg)
             title = title or t
             chunks += build_chunks(t if len(sources) > 1 or t else None, blocks)
             keys.append(key)
+        signal.alarm(0)
         if not chunks:
             raise Fail("No readable text found.")
         key = "|".join(keys)
     except Fail as e:
         notify(str(e)); sys.exit(1)
+    except TooSlow:
+        notify("This took too long to open, so Read Aloud gave up."); sys.exit(1)
 
     if a.print:
         print("\n".join(f"{c}{'  ⏸' if p >= 0.5 else ''}" for c, p in chunks)); return
@@ -898,7 +1201,7 @@ def main():
                                  np.zeros(int(RATE * p), dtype=np.float32)]) for c, p in chunks]
         sf.write(a.out, np.concatenate(audio), RATE)
         print(f"Saved {a.out}"); return
-    speak(title, chunks, key, cfg, restart=a.restart)
+    speak(title, chunks, key, cfg, restart=a.restart, sources=[list(x) for x in sources])
 
 
 if __name__ == "__main__":
@@ -908,5 +1211,5 @@ if __name__ == "__main__":
         raise
     except Exception as e:                                # never fail silently from a hotkey
         import traceback; traceback.print_exc()
-        notify(f"Something went wrong: {e}. Details: $XDG_RUNTIME_DIR/read-aloud/last.log")
+        notify(f"Something went wrong: {e}. Details: {RUN / 'last.log'}")
         sys.exit(1)

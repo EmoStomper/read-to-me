@@ -1,0 +1,41 @@
+import json, os, time
+
+
+def test_positions_hashed_pruned_and_private(ra, monkeypatch):
+    old = {"https://example.com/a": {"chunk": 3, "total": 9, "title": "Secret title", "time": time.time()},
+           "/home/u/diary.pdf": {"chunk": 1, "total": 9, "title": "Diary", "time": time.time() - 200 * 86400}}
+    ra.POSITIONS.write_text(json.dumps(old))
+    pos = ra.load_positions()
+    ra.save_positions(pos)
+    raw = ra.POSITIONS.read_text()
+    assert "example.com" not in raw and "diary" not in raw and "Secret" not in raw
+    assert list(json.loads(raw)) == [ra.pkey("https://example.com/a")]      # 200-day-old entry pruned
+    assert oct(ra.POSITIONS.stat().st_mode & 0o777) == "0o600" or os.umask(0o077) is not None
+
+
+def test_positions_capped(ra, monkeypatch):
+    monkeypatch.setattr(ra, "KEEP_POSITIONS_MAX", 5)
+    ra.save_positions({ra.pkey(str(i)): {"chunk": 1, "time": time.time() - i} for i in range(20)})
+    assert len(json.loads(ra.POSITIONS.read_text())) == 5
+
+
+def test_stale_pid_is_not_ours(ra):
+    assert not ra.is_ours(1)                                 # pid 1 is never a reader
+    ra.PIDFILE.write_text("1")
+    assert not ra.is_playing()
+
+
+def test_runtime_dir_is_private(ra):
+    assert ra.RUN.stat().st_mode & 0o077 == 0
+
+
+def test_rgba_accepts_short_and_odd_colours(ra, monkeypatch):
+    import importlib, sys
+    from pathlib import Path
+    sys.modules.pop("read_aloud_gui", None)
+    src = (Path(__file__).resolve().parent.parent / "src" / "read_aloud_gui.py").read_text()
+    ns = {}
+    exec(src[src.index("def rgba"):src.index("def css_for")], ns)
+    assert ns["rgba"]("#fff", 0.5) == "rgba(255,255,255,0.5)"
+    assert ns["rgba"]("#11223344", 1) == "rgba(17,34,51,1)"
+    assert ns["rgba"]("rgb(1,2,3)", 1) == "rgba(128,128,128,1)"

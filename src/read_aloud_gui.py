@@ -14,7 +14,8 @@ import gi
 gi.require_version("Gtk", "4.0"); gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
-RUN = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "read-aloud"
+RUN = (Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR")
+       else Path.home() / ".cache/read-aloud/run") / "read-aloud"
 CLI = str(Path.home() / ".local/bin/read-aloud")
 APP_ID = "io.github.emostomper.ReadAloud"
 STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "read-aloud"
@@ -48,8 +49,14 @@ def theme_colors():
 
 
 def rgba(hexcol, a):
-    h = hexcol.lstrip("#")
-    r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    """Theme colour (#rgb, #rrggbb or #rrggbbaa) with a new alpha; anything else falls back to grey."""
+    h = str(hexcol).strip().lstrip("#")
+    if len(h) in (3, 4):
+        h = "".join(c * 2 for c in h[:3])
+    try:
+        r, g, b = (int(h[i:i + 2], 16) for i in (0, 2, 4))
+    except ValueError:
+        r = g = b = 128
     return f"rgba({r},{g},{b},{a})"
 
 
@@ -388,7 +395,7 @@ class Player(Gtk.ApplicationWindow):
         """Something stopped part-way recently: (title, chunk) so the player can offer to continue."""
         try:
             rp = json.loads((RUN / "replay.json").read_text())
-            saved = json.loads(POSITIONS.read_text()).get(rp["key"])
+            saved = json.loads(POSITIONS.read_text()).get(rp.get("pkey") or rp["key"])
         except (OSError, ValueError, KeyError):
             return None
         if not saved or time.time() - saved.get("time", 0) > STOPPED_FOR:
@@ -401,9 +408,9 @@ class Player(Gtk.ApplicationWindow):
         if isinstance(value, Gdk.FileList):
             paths = [f.get_path() for f in value.get_files() if f.get_path()]
             if paths:
-                cli(*paths)
+                cli("--", *paths)                        # "--": a file named like an option stays a file
         elif isinstance(value, str) and value.strip():
-            cli(value.strip())
+            cli(f"--text={value.strip()}")              # dropped text is read as text, never as options
         return True
 
     def on_key(self, _c, keyval, _code, state):
