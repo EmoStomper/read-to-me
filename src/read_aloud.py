@@ -104,6 +104,7 @@ CITATION = re.compile(r"\bRetrieved (on )?\d{1,2} \w+ \d{4}|\bRetrieved \w+ \d{1
                       r"Archived from the original|^\s*\d+( \d+)* \"|\bdoi:|\bISBN\b", re.I)
 END_SECTIONS = re.compile(r"^(references|notes|citations|sources|bibliography|external links|see also|"
                           r"further reading|footnotes|related (articles|stories|posts))\b", re.I)
+PROMO = re.compile(r"^\s*(related( stories| articles| coverage)?|read more|read next|also read|more from \w+|see also|watch|listen|recommended|don't miss|sign up)\s*[:|]\s*\S", re.I)   # in-text links to other articles
 BLOCKED = re.compile(r"just a moment|enable javascript|verify you are (a )?human|access denied|"
                      r"are you a robot|captcha|subscribe to (continue|read)", re.I)
 
@@ -170,7 +171,7 @@ def from_url(url, cfg):
             blocks.append(("heading", h))
         elif tag == "p" and not _inside(parents, el, ("item", "quote", "cell")):
             t = "".join(el.itertext())
-            if not CITATION.search(t):
+            if not CITATION.search(t) and not PROMO.match(t):
                 blocks.append(("para", t))
         elif tag == "item":
             it = "".join(el.itertext()).strip()

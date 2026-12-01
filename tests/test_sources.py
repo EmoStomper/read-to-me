@@ -51,3 +51,10 @@ def test_set_voice_keeps_the_rest_of_the_config(ra):
     assert ra.CONFIG.read_text() == '# mine\nvoice = "bf_emma"\nspeed = 1.2\n'
     with pytest.raises(ra.Fail):
         ra.set_voice('x"; rm -rf ~')
+
+
+def test_in_text_related_links_are_skipped(ra):
+    for t in ("RELATED: Michael Caine Talks ‘My Generation’", "Read More: Another story", "ALSO READ | Something"):
+        assert ra.PROMO.match(t)
+    for t in ("Related to this, the studio said no.", "Watch the trailer below.", "He said: watch out."):
+        assert not ra.PROMO.match(t)
