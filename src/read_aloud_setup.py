@@ -50,16 +50,24 @@ def ask(question, default=True):
 
 
 def backup(path):
-    """Copy a file before editing it; returns the backup's path."""
-    dest = path.with_name(f"{path.name}.bak.read-aloud-{STAMP}")
+    """Copy a file before editing it; returns the backup's path. Never overwrites an earlier backup."""
+    dest, n = path.with_name(f"{path.name}.bak.read-aloud-{STAMP}"), 1
+    while dest.exists():
+        n += 1
+        dest = path.with_name(f"{path.name}.bak.read-aloud-{STAMP}-{n}")
     shutil.copy2(path, dest)
     return dest
 
 
 def write(path, text):
-    tmp = path.with_name(f".{path.name}.read-aloud.tmp")
+    """Replace a file's contents atomically. A symlink (dotfiles managers) stays a symlink and its target is
+    written; the file's permissions are kept."""
+    target = path.resolve()
+    tmp = target.with_name(f".{target.name}.read-aloud.tmp")
     tmp.write_text(text)
-    os.replace(tmp, path)
+    if target.exists():
+        shutil.copymode(target, tmp)
+    os.replace(tmp, target)
 
 
 def run(*cmd, **kw):
@@ -80,6 +88,10 @@ def preflight():
         sys.exit(1)
     if not (PLUGIN / "manifest.json").exists():
         sys.exit(f"This doesn't look like the Read Aloud plugin folder: {PLUGIN}")
+    m = re.search(r"(\d+)\.(\d+)", run("wl-copy", "--version").stdout)
+    if not m or (int(m[1]), int(m[2])) < (2, 3):
+        print("    Note: wl-clipboard is older than 2.3, so clipboards Read Aloud puts back may show up twice in "
+              "clipboard history. Update it with: sudo pacman -Syu wl-clipboard")
     free = shutil.disk_usage(APP.parent if APP.parent.exists() else HOME).free
     if not (APP / "venv").exists() and free < 2 * 1024 ** 3:
         sys.exit("Read Aloud needs about 1.2 GB free (speech engine and voice); less than 2 GB is free.")
@@ -118,7 +130,7 @@ def models():
         if dest.exists() and sha256(dest) == digest:
             continue
         part = dest.with_suffix(dest.suffix + ".part")
-        subprocess.run(["curl", "-fL", "--proto", "=https", "--progress-bar", "-o", str(part), f"{MODELS_URL}/{name}"],
+        subprocess.run(["curl", "-fL", "--proto", "=https", "--proto-redir", "=https", "--progress-bar", "-o", str(part), f"{MODELS_URL}/{name}"],
                        check=True)
         if sha256(part) != digest:
             part.unlink()
@@ -160,28 +172,51 @@ def settings():
         shutil.copy(PLUGIN / "config.example.toml", CFG / "config.toml")
 
 
+MIME_RECORD = STATE / "setup-mime-defaults.json"           # default apps setup pinned, so uninstall can undo it
+
+
 def open_with():
-    """'Open With → Read Aloud' for documents. Never the double-click default for anything."""
+    """'Open With → Read Aloud' for documents. It never replaces the app that opens a type on double-click."""
     say("\"Open With → Read Aloud\" for PDF, EPUB, DOCX, Markdown, HTML and text files")
     APPS.mkdir(parents=True, exist_ok=True)
     text = (PLUGIN / "integrations/desktop/read-aloud.desktop.in").read_text().replace("@BIN@", str(BIN))
+    mimes = re.search(r"^MimeType=(.*)$", text, re.M).group(1).strip(";").split(";")
+    before = {m: run("xdg-mime", "query", "default", m).stdout.strip() for m in mimes}
     write(DESKTOP, text)
     run("update-desktop-database", "-q", str(APPS))
-    mimes = re.search(r"^MimeType=(.*)$", text, re.M).group(1).strip(";").split(";")
-    stolen = [m for m in mimes if run("xdg-mime", "query", "default", m).stdout.strip() == "read-aloud.desktop"]
-    if not stolen:
+    taken = {m: before[m] for m in mimes if before[m] and before[m] != "read-aloud.desktop"
+             and run("xdg-mime", "query", "default", m).stdout.strip() == "read-aloud.desktop"}
+    if not taken:
+        return
+    print("    Adding the menu entry changed which app opens these files on double-click:")
+    print("\n".join(f"      {m}: was {app}" for m, app in taken.items()))
+    if not ask("    Keep your previous apps as the defaults (this writes them to mimeapps.list)?"):
         return
     mimeapps = CONFIG_DIR / "mimeapps.list"
     if mimeapps.exists():
-        print(f"    Backed up {mimeapps} to {backup(mimeapps).name}")
-    caches = [Path("/usr/share/applications/mimeinfo.cache"), APPS / "mimeinfo.cache"]
-    cache = "\n".join(p.read_text(errors="ignore") for p in caches if p.exists())
-    for m in stolen:
-        found = re.search(rf"^{re.escape(m)}=(.*)$", cache, re.M)
-        alt = [a for a in (found.group(1).split(";") if found else []) if a and a != "read-aloud.desktop"]
-        if alt:
-            run("xdg-mime", "default", alt[0], m)
-            print(f"    Kept {alt[0]} as the default app for {m}")
+        print(f"    Backed up {mimeapps.name} to {backup(mimeapps).name}")
+    for m, app in taken.items():
+        run("xdg-mime", "default", app, m)
+    record = json.loads(MIME_RECORD.read_text()) if MIME_RECORD.exists() else {}
+    record.update(taken)
+    MIME_RECORD.parent.mkdir(parents=True, exist_ok=True)
+    MIME_RECORD.write_text(json.dumps(record, indent=1))
+
+
+def undo_open_with_defaults():
+    """Remove the default-app lines setup wrote, if they are still exactly what it wrote."""
+    if not MIME_RECORD.exists():
+        return
+    record = json.loads(MIME_RECORD.read_text())
+    mimeapps = CONFIG_DIR / "mimeapps.list"
+    if mimeapps.exists():
+        lines = mimeapps.read_text().splitlines()
+        ours_ = {f"{m}={app}" for m, app in record.items()} | {f"{m}={app};" for m, app in record.items()}
+        kept = [l for l in lines if l.strip() not in ours_]
+        if kept != lines:
+            backup(mimeapps)
+            write(mimeapps, "\n".join(kept) + "\n")
+    MIME_RECORD.unlink()
 
 
 # ---------------------------------------------------------------- the pre-plugin install (install.sh --omarchy)
@@ -190,38 +225,51 @@ OLD_LINE = re.compile(r"read_aloud|read-aloud|Read Aloud|readaloud")
 
 
 def old_install_edits():
-    """What install.sh --omarchy added: [(file, [line numbers to drop])]. Only lines that are clearly ours."""
+    """What install.sh --omarchy added: [(file, [line numbers to drop], problem or "")]. Only lines that are
+    clearly ours; if something looks hand-edited (a bind split over lines, a rule without a clear end), that file
+    is reported and left alone."""
     found = []
+    balanced = lambda l: l.count("(") == l.count(")") and l.count("{") == l.count("}")
     b = HYPR / "bindings.lua"
     if b.exists():
         lines = b.read_text().splitlines()
         drop = [i for i, l in enumerate(lines) if MARK not in l and (
-            re.match(r"\s*-- (Read Aloud|Super\+R: highlighted)", l) or re.match(r"\s*local read_aloud = ", l)
+            re.match(r"\s*-- (Read Aloud \(|Super\+R: highlighted)", l) or re.match(r"\s*local read_aloud = ", l)
             or re.match(r"\s*o\.bind\(.*(read_aloud|Read Aloud menu)", l))]
-        found.append((b, drop))
+        uses = [i for i, l in enumerate(lines) if "read_aloud" in l and i not in drop]
+        problem = ("a Read Aloud bind is split over several lines" if any(not balanced(lines[i]) for i in drop) or uses
+                   else "")
+        found.append((b, drop, problem))
     a = HYPR / "autostart.lua"
     if a.exists():
         lines = a.read_text().splitlines()
-        found.append((a, [i for i, l in enumerate(lines)
-                          if re.match(r"\s*-- Read Aloud", l) or "read-aloud --mark-selection" in l]))
+        drop = [i for i, l in enumerate(lines) if re.match(r"\s*-- Read Aloud:", l) or "read-aloud --mark-selection" in l]
+        found.append((a, drop, "" if all(balanced(lines[i]) for i in drop) else "the watcher line is split"))
     h = HYPR / "hyprland.lua"
     if h.exists():
-        lines, drop, inside = h.read_text().splitlines(), [], False
+        lines, drop, problem = h.read_text().splitlines(), [], ""
         for i, l in enumerate(lines):
             if re.match(r"\s*-- (Read Aloud player|take focus when it opens|Small floating, pinned window)", l):
                 drop.append(i)
             elif 'o.window("^io\\\\.github\\\\.emostomper\\\\.ReadAloud$"' in l:
-                inside = True
-            if inside:
-                drop.append(i)
-                if l.strip() == "})":
-                    inside = False
-        found.append((h, drop))
+                if balanced(l):                          # the whole rule on one line
+                    drop.append(i)
+                    continue
+                end = next((j for j in range(i + 1, min(i + 12, len(lines)))
+                            if lines[j].strip() in ("})", "}),")), None)
+                body_ok = end is not None and all(re.match(r"\s*[a-z_]+ = ", lines[j]) for j in range(i + 1, end))
+                if body_ok:
+                    drop.extend(range(i, end + 1))
+                else:
+                    problem = "the player's window rule looks hand-edited"
+        found.append((h, drop, problem))
     if MENU_EXT.exists():
         lines = MENU_EXT.read_text().splitlines()
-        found.append((MENU_EXT, [i for i, l in enumerate(lines)
-                                 if re.match(r'\s*"readaloud[".]', l) or re.match(r"\s*// Read Aloud", l)]))
-    return [(f, d) for f, d in found if d]
+        drop = [i for i, l in enumerate(lines) if re.match(r'\s*"readaloud[".]', l) or re.match(r"\s*// Read Aloud", l)]
+        found.append((MENU_EXT, drop, "" if all(lines[i].rstrip().endswith(("},", "}")) or
+                                                lines[i].lstrip().startswith("//") for i in drop)
+                      else "a Read Aloud menu entry is split over several lines"))
+    return [(f, d, p) for f, d, p in found if d or p]
 
 
 def drop_lines(lines, drop):
@@ -255,14 +303,20 @@ def migrate():
     if not edits:
         return
     say("Found Read Aloud's older install in your config. These lines will be removed:")
-    for f, drop in edits:
+    for f, drop, problem in edits:
         lines = f.read_text().splitlines()
         print(f"  {f.relative_to(HOME) if f.is_relative_to(HOME) else f}:")
+        if problem:
+            print(f"    (left alone: {problem}; remove the Read Aloud lines from this file by hand)")
+            continue
         for i in drop:
             print(f"    - {lines[i]}")
-    if not ask("Remove them (each file is backed up first)?"):
-        print("    Left as they are. The old keys keep working until you remove them.")
+    edits = [(f, d) for f, d, problem in edits if not problem]
+    if not edits or not ask("Remove them (each file is backed up first)?"):
+        print("    Nothing removed. The old keys keep working until you remove them.")
         return
+    before = config_errors()
+    backups = []
     for f, drop in edits:
         kept = drop_lines(f.read_text().splitlines(), set(drop))
         if f == MENU_EXT:
@@ -271,15 +325,24 @@ def migrate():
             if len(real) >= 2 and kept[real[-1]].strip() == "}" and kept[real[-2]].rstrip().endswith(","):
                 kept[real[-2]] = kept[real[-2]].rstrip()[:-1]
         text = "\n".join(kept).rstrip("\n") + "\n"
-        if f == MENU_EXT:
-            if not jsonc_ok(text):
-                print(f"    Couldn't safely edit {f}; left unchanged. Remove the \"readaloud\" entries by hand.")
-                continue
-        print(f"    {f.name}: backup {backup(f).name}")
+        if f == MENU_EXT and not jsonc_ok(text):
+            print(f"    Couldn't safely edit {f}; left unchanged. Remove the \"readaloud\" entries by hand.")
+            continue
+        saved = backup(f)
+        backups.append((f, saved))
+        print(f"    {f.name}: backup {saved.name}")
         write(f, text)
+    run("hyprctl", "reload")
+    time.sleep(1)
+    after = config_errors()
+    if after and after != before:
+        for f, saved in backups:
+            write(f, saved.read_text())
+        run("hyprctl", "reload")
+        print(f"Hyprland reported an error after the change, so all of it was undone:\n{after}")
+        return
     # the old highlight watcher, started by autostart.lua; the plugin's service runs its own
     run("pkill", "-f", r"wl-paste --primary --watch .*read-aloud --mark-selection")
-    run("hyprctl", "reload")
 
 
 # ---------------------------------------------------------------- keys: one managed line in bindings.lua
@@ -295,14 +358,28 @@ def keys_present():
 
 def key_conflicts():
     """Super+R, Super+Shift+R or Super+Alt+R already bound to something that isn't Read Aloud."""
-    try:
-        binds = json.loads(run("hyprctl", "binds", "-j").stdout or "[]")
-    except json.JSONDecodeError:
-        return []
+    binds = read_binds()
+    if binds is None:
+        return None                                      # can't check: don't add keys on top of unknown ones
     mods = {64: "SUPER + R", 65: "SUPER + SHIFT + R", 72: "SUPER + ALT + R"}
     return [f"{mods[b['modmask']]} → {b.get('description') or b.get('arg')}" for b in binds
             if b.get("key", "").upper() == "R" and b.get("modmask") in mods
             and not re.search(r"read(ing)? aloud|read-?aloud", f"{b.get('description', '')} {b.get('arg', '')}", re.I)]
+
+
+def read_binds():
+    try:
+        binds = json.loads(run("hyprctl", "binds", "-j").stdout)
+        return binds if isinstance(binds, list) else None
+    except (json.JSONDecodeError, TypeError):
+        return None
+
+
+def our_keys_bound():
+    binds = read_binds() or []
+    ours_ = {b.get("modmask") for b in binds if b.get("key", "").upper() == "R"
+             and re.search(r"read(ing)? aloud", b.get("description", ""), re.I)}
+    return {64, 65, 72} <= ours_
 
 
 def config_errors():
@@ -314,6 +391,10 @@ def add_keys():
         say("Super+R keys: already set up")
         return
     conflicts = key_conflicts()
+    if conflicts is None:
+        print("Couldn't read Hyprland's current keys (is Hyprland running?), so the keys weren't added. "
+              "Run read-aloud-setup --keys later.")
+        return
     if conflicts:
         print("These keys are already used, so Read Aloud won't add its own:")
         print("\n".join(f"    {c}" for c in conflicts))
@@ -329,12 +410,18 @@ def add_keys():
     saved = backup(BINDINGS)
     write(BINDINGS, BINDINGS.read_text().rstrip("\n") + "\n\n" + managed_line() + "\n")
     run("hyprctl", "reload")
-    time.sleep(0.5)
+    bound = False
+    for _ in range(10):                                  # Hyprland reloads in the background
+        time.sleep(0.3)
+        if our_keys_bound():
+            bound = True
+            break
     after = config_errors()
-    if after and after != before:
-        shutil.copy2(saved, BINDINGS)
+    if (after and after != before) or not bound:
+        write(BINDINGS, saved.read_text())
         run("hyprctl", "reload")
-        print(f"Hyprland reported an error, so the change was undone:\n{after}")
+        why = after if after and after != before else "the keys didn't appear in Hyprland after loading the file"
+        print(f"The keys didn't work, so the change was undone ({why}).")
         return
     say(f"Super+R keys added (backup: {saved.name})")
 
@@ -362,12 +449,32 @@ def uninstall():
         DESKTOP.unlink()
         run("update-desktop-database", "-q", str(APPS))
     say("Removed the launchers and the \"Open With\" entry")
-    if APP.exists() and ask(f"Delete the speech engine and voice in {APP} (about 1 GB)?"):
-        shutil.rmtree(APP)
+    undo_open_with_defaults()
+    engine_parts = [APP / "venv", APP / "models", APP / "installed-lock.sha256"]
+    if any(p.exists() for p in engine_parts) and ask(f"Delete the speech engine and voice in {APP} (about 1 GB)?",
+                                                     default=False):
+        for part in engine_parts:                        # only what setup made; anything else in the folder stays
+            if part.is_dir() and not part.is_symlink():
+                shutil.rmtree(part)
+            elif part.exists() or part.is_symlink():
+                part.unlink()
+        try:
+            APP.rmdir()                                  # only if now empty
+        except OSError:
+            pass
     if (CFG.exists() or STATE.exists()) and ask("Delete your Read Aloud settings and saved positions?", default=False):
         shutil.rmtree(CFG, ignore_errors=True)
         shutil.rmtree(STATE, ignore_errors=True)
     print("To remove the plugin itself: omarchy plugin remove io.github.emostomper.read-aloud")
+
+
+def config_outside_home():
+    """XDG_CONFIG_HOME pointing outside HOME is unusual; it's also how a 'fake HOME' test can hit a real config."""
+    try:
+        CONFIG_DIR.resolve().relative_to(HOME.resolve())
+        return False
+    except ValueError:
+        return True
 
 
 def main():
@@ -375,6 +482,9 @@ def main():
     if args & {"-h", "--help"}:
         print(__doc__)
         return
+    if config_outside_home() and not ask(f"Your config folder ({CONFIG_DIR}) is outside your home folder ({HOME}). "
+                                         f"Change files there?", default=False):
+        sys.exit("Stopped; nothing was changed.")
     if "--uninstall" in args:
         uninstall()
         return

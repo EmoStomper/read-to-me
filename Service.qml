@@ -20,9 +20,20 @@ Item {
     id: watcher
     command: ["wl-paste", "--primary", "--watch", root.pluginDir + "bin/read-aloud-mark"]
     running: true
-    // wl-paste exits if the compositor restarts its data device; start it again a little later.
-    onExited: restart.start()
+    // wl-paste exits if the compositor restarts its data device; start it again a little later, backing off,
+    // and give up after 10 quick failures in a row (wl-paste missing) rather than retrying forever.
+    onStarted: root.startedAt = Date.now()
+    onExited: {
+      root.failures = (Date.now() - root.startedAt < 10000) ? root.failures + 1 : 0
+      if (root.failures < 10) {
+        restart.interval = Math.min(60000, 3000 * Math.pow(2, root.failures))
+        restart.start()
+      }
+    }
   }
+
+  property real startedAt: 0
+  property int failures: 0
 
   Timer {
     id: restart

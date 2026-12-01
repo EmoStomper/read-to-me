@@ -17,7 +17,7 @@ Speech is made on your machine: no accounts, no cloud voices, no analytics. The 
 | Right-click a file → **Open With → Read Aloud** | PDF, EPUB, DOCX, Markdown, HTML, plain text |
 | Drop a file or link on the player, or **Ctrl + V** | That file or link |
 
-**Safety by design.** Read Aloud only presses keys for you (Ctrl+C, and Ctrl+L for the tab's address) in browsers and Nautilus, and only in the window it checked; terminals, editors, VMs, remote desktops and games never get keys, so highlight there instead. It never clears your clipboard: if it copies something to look at it, your earlier clipboard (text, screenshot or files) is put back, marked so clipboard history doesn't record it twice. Clipboards copied by a password manager are refused. Highlighted text that looks like a file path is read as text, never opened.
+**Safety by design.** Read Aloud only presses keys for you (Ctrl+C, and Ctrl+L for the tab's address) in browsers and file managers, and only after checking which window is focused. Terminals, editors, VMs, remote desktops and games never get keys, so highlight there instead. Web terminals inside a browser tab (ttyd, Cockpit, Jupyter and similar) are skipped when their tab title gives them away; if yours doesn't, highlight there too. It never clears your clipboard: when it copies something to look at it, your earlier clipboard is put back (text, a screenshot, or copied and cut files), and formatted text comes back as plain text. If the clipboard holds something it couldn't put back exactly (a password, app data such as layers or nodes, files cut in Dolphin), it doesn't copy at all. Clipboards copied by a password manager are never read. Highlighted text that looks like a file path is read as text, never opened.
 
 Pages that only show content to your logged-in browser (Claude, Google Docs, Notion, …) can't be fetched, so it tells you to **Ctrl + A** and press **Super + R** instead of reading a stub. Brave Speedreader + Ctrl + A works the same way for paywalled articles.
 
@@ -35,7 +35,7 @@ PDFs are read in column order with running headers, footers and page numbers rem
 
 Long articles and books resume where you stopped; *Restart* in the menu starts over.
 
-**What is kept on your machine.** Resume positions (`~/.local/state/read-aloud/positions.json`) store a hash of the source, the sentence number and a time: no titles, paths or links. Entries older than 90 days are dropped, and at most 200 are kept. The text being read sits in `$XDG_RUNTIME_DIR/read-aloud` (memory only, cleared at logout and after 2 hours). Files are readable by you only. Your media controls (MPRIS) show the title of what's being read, like any music player.
+**What is kept on your machine.** Resume positions (`~/.local/state/read-aloud/positions.json`) store a hash of the source, the sentence number and a time: no titles, paths or links. Entries older than 90 days are dropped, and at most 200 are kept. The text being read sits in `$XDG_RUNTIME_DIR/read-aloud` (memory only, cleared at logout; Read Aloud also removes it once it's older than 2 hours, the next time it runs). Files are readable by you only. Your media controls (MPRIS) show the title of what's being read, like any music player.
 
 **Player window** (opens automatically while reading, closes itself when done): the current sentence, progress, time left and speed, plus back / pause / forward / slower / faster, a volume slider (remembered) and stop. It floats, stays on top, doesn't steal focus, follows your Omarchy theme live, and moves with **Super + drag**. When focused: Space pauses, ← → skip sentences, + − change speed, ↑ ↓ volume, M mutes, Esc closes (reading continues).
 
@@ -57,7 +57,7 @@ omarchy plugin add https://github.com/EmoStomper/read-aloud --enable
 Setup checks everything before it changes anything, then:
 
 - creates a Python 3.12 environment in `~/.local/share/read-aloud` from hash-locked packages, and downloads the Kokoro voice (~330 MB, SHA-256 verified). About 1.2 GB in all.
-- links `read-aloud`, `read-aloud-gui` and `read-aloud-setup` into `~/.local/bin`, and adds *Open With → Read Aloud* for documents (never as the double-click default).
+- links `read-aloud`, `read-aloud-gui` and `read-aloud-setup` into `~/.local/bin`, and adds *Open With → Read Aloud* for documents. If adding it would change which app opens a file type on double-click, setup asks to keep your previous app (and `--uninstall` undoes that). For a type no other app opens, Read Aloud may become the app that does.
 - **asks** before adding the keys. If you say yes, it adds one line to `~/.config/hypr/bindings.lua` that loads the plugin's [`hypr/read-aloud.lua`](hypr/read-aloud.lua) (Super+R, Super+Shift+R, Super+Alt+R and the player's window rule). It backs the file up first, undoes the change if Hyprland reports an error, and won't touch keys you already use for something else.
 
 The plugin's background service only watches when text gets highlighted (not what), so Super+R can tell a fresh highlight from a stale one. Nothing else runs until you press a key.

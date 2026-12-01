@@ -69,7 +69,7 @@ def load_config():
         try:
             cfg.update(tomllib.loads(CONFIG.read_text()))
         except Exception as e:
-            notify(f"Ignoring bad config {CONFIG}: {e}")
+            notify(f"Ignoring a bad setting in ~/.config/read-aloud/config.toml: {type(e).__name__}")
     for k in DEFAULTS:
         v = os.environ.get(f"READ_ALOUD_{k.upper()}")
         if v is not None:
@@ -402,12 +402,19 @@ def load_source(kind, src, cfg):
 
 # ---------------------------------------------------------------- context (Super+R)
 
-def sh(*cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, **kw).stdout
+def sh(*cmd, timeout=5, **kw):
+    """Run a desktop tool; a tool that hangs (an unresponsive clipboard owner) counts as no answer."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, **kw).stdout
+    except subprocess.TimeoutExpired:
+        return ""
 
 
-def sh_bytes(*cmd):
-    return subprocess.run(cmd, capture_output=True).stdout
+def sh_bytes(*cmd, timeout=5):
+    try:
+        return subprocess.run(cmd, capture_output=True, timeout=timeout).stdout
+    except subprocess.TimeoutExpired:
+        return b""
 
 
 def active_window():
@@ -423,7 +430,7 @@ BROWSER_TAGS = {"chromium-based-browser", "firefox-based-browser"}
 FILE_MANAGERS = {"org.gnome.nautilus", "thunar", "nemo", "org.kde.dolphin", "pcmanfm", "pcmanfm-qt", "caja"}
 WEB_CONSOLES = re.compile(r"ttyd|proxmox|jupyter|cockpit|code-server|novnc|guacamole|devtools|cloud shell|"
                           r"web terminal|webssh", re.I)
-KEY_NAME = re.compile(r"^[A-Za-z0-9]*$")
+KEY_NAME = re.compile(r"[A-Za-z0-9]*")
 
 
 class FocusChanged(Exception):
@@ -455,7 +462,8 @@ def keys_allowed(win):
 def send_shortcut(mods, key, win):
     """Press a shortcut in the window we checked, and only that one. Hyprland itself releases the key 50 ms
     later (as Omarchy's own clipboard bindings do), so it can't stay stuck if this process dies."""
-    assert KEY_NAME.match(mods) and KEY_NAME.match(key)
+    if not (KEY_NAME.fullmatch(mods) and KEY_NAME.fullmatch(key)):
+        raise ValueError("bad key name")
     if active_window().get("address") != win.get("address"):
         raise FocusChanged
     k = f'{{ mods = "{mods}", key = "{key}", state = "%s" }}'
@@ -485,25 +493,47 @@ def clip_signature(types=None):
     return [sorted(types), digest]
 
 
+class ClipboardUnsafe(Exception):
+    """The clipboard holds something Read Aloud couldn't put back exactly, so it must not copy over it."""
+
+
 def clip_save(types):
-    """What is on the clipboard now, in a form that can be put back: (mime or "text", bytes) or None."""
+    """What is on the clipboard now, in a form that can be put back: (mime or "text", bytes),
+    None when it is empty, or ClipboardUnsafe when it can't be put back (then no keys are sent)."""
+    if not types:
+        return None
+    if is_private(types):
+        raise ClipboardUnsafe("private")                 # a password is never copied over, saved or restored
+    if "x-special/gnome-copied-files" in types:          # files copied or cut in a GTK file manager: keeps "cut"
+        return "x-special/gnome-copied-files", sh_bytes("wl-paste", "--type", "x-special/gnome-copied-files")
     if "text/uri-list" in types:
+        if any("cutselection" in t for t in types):      # a cut in Dolphin/Qt: the pending move can't be restored
+            raise ClipboardUnsafe("cut files")
         return "text/uri-list", sh_bytes("wl-paste", "--type", "text/uri-list")
-    images = [t for t in types if t.startswith("image/")]
-    if images and not has_text(types):
-        data = sh_bytes("wl-paste", "--type", images[0])
-        return (images[0], data) if len(data) <= 64 * 1024 * 1024 else None
-    if has_text(types):
+    if has_text(types):                                  # plain or rich text: put back as plain text
         return "text", sh_bytes("wl-paste", "--no-newline", "--type", "text")
-    return None
+    images = [t for t in types if t.startswith("image/")]
+    if images:
+        data = sh_bytes("wl-paste", "--type", images[0], timeout=10)
+        if data and len(data) <= 64 * 1024 * 1024:
+            return images[0], data
+    raise ClipboardUnsafe("unknown")                     # app data (layers, nodes...) or a huge image
 
 
 def clip_restore(saved):
-    """Put the earlier clipboard back. Marked sensitive so clipboard history doesn't record it a second time."""
+    """Put the earlier clipboard back. Marked sensitive so clipboard history doesn't record it a second time;
+    wl-clipboard older than 2.3 has no --sensitive, so try again without it."""
     if not saved:
         return
     mime, data = saved
-    subprocess.run(["wl-copy", "--sensitive", *([] if mime == "text" else ["--type", mime])], input=data)
+    args = [] if mime == "text" else ["--type", mime]
+    for extra in (["--sensitive"], []):
+        try:
+            if subprocess.run(["wl-copy", *extra, *args], input=data, timeout=5,
+                              capture_output=True).returncode == 0:
+                break
+        except subprocess.TimeoutExpired:
+            pass
     try:
         write_json(RUN / "restored.json", clip_signature())
     except Exception:
@@ -511,7 +541,9 @@ def clip_restore(saved):
 
 
 def is_private(types):
-    """The clipboard came from a password manager (or anything else marked sensitive), and not from our restore."""
+    """The clipboard came from a password manager (or anything else marked sensitive), and not from our own
+    restore. A private clipboard is never restored by us (no keys are sent over it), so our restores never
+    carry a password."""
     if "x-kde-passwordManagerHint" not in types:
         return False
     try:
@@ -522,15 +554,17 @@ def is_private(types):
 
 def grab_via_clipboard(win, steps, mime=None):
     """Press keys that copy something, read what they copied, then put the earlier clipboard back.
-    The clipboard is never cleared: if nothing new was copied, it is left exactly as it was."""
+    The clipboard is never cleared: if nothing new was copied, it is left exactly as it was. If the earlier
+    clipboard can't be put back exactly (private, app data, cut files), no keys are sent: ClipboardUnsafe."""
     types = clip_types()
-    before, saved = clip_signature(types), clip_save(types)
+    saved = clip_save(types)
+    before = clip_signature(types)
     changed, sent, got = False, False, b""
     try:
         for mods, key, delay in steps:
             sent = True
             send_shortcut(mods, key, win); time.sleep(delay)
-        deadline = time.time() + 0.5
+        deadline = time.time() + 1.0                     # a busy browser can take a moment to answer Ctrl+C
         while time.time() < deadline:
             if clip_signature() != before:
                 changed = True
@@ -544,10 +578,11 @@ def grab_via_clipboard(win, steps, mime=None):
                 got = sh_bytes("wl-paste", "--no-newline", "--type", mime)
     finally:
         if sent and not changed:
+            time.sleep(0.3)                              # one last look for a late copy
             try:
                 changed = clip_signature() != before
             except Exception:
-                changed = True                         # can't tell what happened: put the old clipboard back
+                changed = True                           # can't tell what happened: put the old clipboard back
         if changed:
             clip_restore(saved)
     return got.decode("utf-8", "ignore").strip()
@@ -599,7 +634,13 @@ def fresh_selection(cfg, win):
     try:
         meta = json.loads(SELFILE.read_text())
     except (FileNotFoundError, json.JSONDecodeError):
-        sh("wl-copy", "--primary", "--clear")         # no watcher running: clear it so it isn't read twice
+        # No watcher running (plugin disabled): we can't tell its age, but never read the same highlight twice.
+        # Only a hash is kept, and the selection itself is left alone, so middle-click paste still works.
+        digest = hashlib.sha256(sel.encode()).hexdigest()
+        marker = RUN / "selection-read.sha256"
+        if marker.exists() and marker.read_text().strip() == digest:
+            return ""
+        marker.write_text(digest)
         return sel
     if meta.get("time", 0) <= consumed_time():
         return ""                                      # already read; middle-click paste still has it
@@ -672,9 +713,18 @@ def context_source(cfg):
         notify("The window changed while Read Aloud was looking at it. Press Super+R again."); return []
     except KeysUnsupported:                            # this Hyprland can't send keys: highlights still work
         no_keys = " (This Hyprland can't send keys, so pages and files need a highlight or a copy first.)"
+    except ClipboardUnsafe as why:
+        if str(why) == "private":
+            raise Fail("Your clipboard holds a password, so Read Aloud won't copy over it or read it. "
+                       "Highlight the text, then press Super+R.")
+        no_keys = (" (Your clipboard holds something Read Aloud couldn't put back exactly, so it didn't copy "
+                   "from this window. Highlight the text instead.)")
     else:
         no_keys = ""
-    _, what = clipboard_sources()
+    try:
+        _, what = clipboard_sources()
+    except Fail as e:
+        raise Fail(f"{e}{no_keys}")
     write_json(ARMED, {"time": time.time(), "sig": clip_signature()})
     notify(f"Nothing highlighted here. Press Super+R again within 5 seconds to read {what}.{no_keys}")
     return []
@@ -720,6 +770,17 @@ def build_chunks(title, blocks, limit=350):
 
 
 # ---------------------------------------------------------------- playback control (mpv IPC)
+
+def mpv_ok(*command):
+    """Send a command to mpv; True only if mpv answered "success"."""
+    try:
+        s = socket.socket(socket.AF_UNIX); s.settimeout(2); s.connect(str(SOCK))
+        s.sendall((json.dumps({"command": list(command)}) + "\n").encode())
+        data = s.recv(65536); s.close()
+        return any(json.loads(l).get("error") == "success" for l in data.decode().splitlines() if l.strip())
+    except (OSError, ValueError):
+        return False
+
 
 def mpv_cmd(*command):
     try:
@@ -1048,7 +1109,7 @@ def speak(title, chunks, key, cfg, restart=False, start=None, gen=None, sources=
     except (FileNotFoundError, ValueError):
         volume = 100
     mpv = subprocess.Popen(["mpv", "--no-video", "--really-quiet", "--idle=no", f"--speed={speed}", f"--volume={volume}", f"--pause={'yes' if paused else 'no'}",
-                            f"--input-ipc-server={SOCK}", f"--force-media-title={title or 'Read Aloud'}",
+                            f"--input-ipc-server={SOCK}", "--force-media-title=Read Aloud",
                             "--demuxer=rawaudio", "--demuxer-rawaudio-format=floatle",
                             f"--demuxer-rawaudio-rate={RATE}", "--demuxer-rawaudio-channels=1",
                             "--cache=yes", "--demuxer-seekable-cache=yes", "--demuxer-max-back-bytes=512MiB",
@@ -1057,6 +1118,12 @@ def speak(title, chunks, key, cfg, restart=False, start=None, gen=None, sources=
         if bool(p.get("paused")) != paused:              # pause pressed in the last instant: follow it
             time.sleep(0.2); mpv_cmd("set_property", "pause", bool(p.get("paused")))
         p["started"] = True; write_json(PENDING, p)
+    def media_title():                                   # set over IPC, so the title isn't visible in `ps`
+        for _ in range(50):
+            if mpv_ok("set_property", "force-media-title", title or "Read Aloud"):
+                return
+            time.sleep(0.1)
+    threading.Thread(target=media_title, daemon=True).start()
     sess = {"title": title, "key": key, "first": first, "total": len(chunks), "starts": [], "loading": True,
             "sources": sources}
     write_json(RUN / "chunks.json", [c for c, _ in chunks])
@@ -1150,8 +1217,13 @@ def set_voice(voice):
     text, n = re.subn(r"(?m)^voice\s*=.*$", line, text)
     if not n:
         text = line + "\n" + text
-    CONFIG.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CONFIG.with_name(".config.toml.tmp"); tmp.write_text(text); os.replace(tmp, CONFIG)
+    target = CONFIG.resolve()                            # a symlinked config (dotfiles) stays a symlink
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.tmp"); tmp.write_text(text)
+    if target.exists():
+        import shutil
+        shutil.copymode(target, tmp)
+    os.replace(tmp, target)
     label = dict(VOICE_MENU).get(voice, voice)
     notify(f"Voice: {label}")
 
@@ -1190,6 +1262,9 @@ def doctor(cfg):
     missing = [c for c in ("mpv", "wl-paste", "wl-copy", "pdftotext", "pdfinfo", "notify-send", "hyprctl",
                            "omarchy-menu-select") if not shutil.which(c)]
     check("system commands", not missing, "missing: " + ", ".join(missing) if missing else "")
+    m = re.search(r"(\d+)\.(\d+)", sh("wl-copy", "--version"))
+    wl_ok = bool(m) and (int(m[1]), int(m[2])) >= (2, 3)
+    check("wl-clipboard 2.3 or newer", wl_ok, "" if wl_ok else "older versions add restored clipboards to history")
     for name, digest in MODEL_SHA.items():
         f = HOME / "models" / name
         ok = f.exists() and hashlib.sha256(f.read_bytes()).hexdigest() == digest

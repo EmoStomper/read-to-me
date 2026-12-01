@@ -8,10 +8,12 @@ SRC = Path(__file__).resolve().parent.parent / "src"
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    for var in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "READ_ALOUD_HOME"):
+        monkeypatch.delenv(var, raising=False)                # a fake HOME alone isolates nothing (review N1)
     monkeypatch.syspath_prepend(str(SRC))
     sys.modules.pop("read_aloud_setup", None)
     mod = importlib.import_module("read_aloud_setup")
+    assert str(mod.CONFIG_DIR).startswith(str(tmp_path)) and str(mod.APP).startswith(str(tmp_path))
     (tmp_path / ".config/hypr").mkdir(parents=True)
     (tmp_path / ".config/omarchy/extensions").mkdir(parents=True)
     return mod
@@ -47,7 +49,8 @@ def test_migration_removes_only_our_lines(setup):
     b = setup.HYPR / "bindings.lua"; b.write_text(OLD_BINDINGS)
     m = setup.MENU_EXT; m.write_text(OLD_MENU)
     setup.YES = True
-    setup.run = lambda *a, **k: None
+    setup.run = lambda *a, **k: type("R", (), {"stdout": ""})()
+    setup.time.sleep = lambda s: None
     setup.migrate()
     assert b.read_text() == ('o.bind("SUPER + RETURN", "Terminal", "foot")\n\n\n'
                              "-- my own notes, with two blank lines above that must survive\n\n"
@@ -58,11 +61,29 @@ def test_migration_removes_only_our_lines(setup):
     assert list(setup.HYPR.glob("bindings.lua.bak.read-aloud-*"))
 
 
+OUR_BINDS = json.dumps([{"modmask": m, "key": "R", "arg": "1", "description": d} for m, d in
+                        ((64, "Read aloud (highlight / page / file)"), (65, "Stop reading aloud"), (72, "Read Aloud menu"))])
+
+
+def fake_hypr(setup, monkeypatch, errors=("", ""), binds_after=OUR_BINDS):
+    """hyprctl stub: binds are empty until the keys line is in bindings.lua, then show binds_after."""
+    errs = iter(errors)
+    def run(*a, **k):
+        if "binds" in a:
+            out = binds_after if setup.MARK in setup.BINDINGS.read_text() else "[]"
+        elif "configerrors" in a:
+            out = next(errs, "")
+        else:
+            out = ""
+        return type("R", (), {"stdout": out, "returncode": 0})()
+    monkeypatch.setattr(setup, "run", run)
+    monkeypatch.setattr(setup.time, "sleep", lambda s: None)
+
+
 def test_keys_line_added_once_and_removed_cleanly(setup, monkeypatch):
     b = setup.BINDINGS; b.write_text('o.bind("SUPER + RETURN", "Terminal", "foot")\n')
     setup.YES = True
-    calls = []
-    monkeypatch.setattr(setup, "run", lambda *a, **k: calls.append(a) or type("R", (), {"stdout": "[]" if "binds" in a else ""})())
+    fake_hypr(setup, monkeypatch)
     setup.add_keys(); setup.add_keys()
     assert b.read_text().count(setup.MARK) == 1
     assert "hypr/read-aloud.lua" in b.read_text()
@@ -73,13 +94,26 @@ def test_keys_line_added_once_and_removed_cleanly(setup, monkeypatch):
 def test_keys_rolled_back_on_hyprland_error(setup, monkeypatch):
     b = setup.BINDINGS; original = 'o.bind("SUPER + RETURN", "Terminal", "foot")\n'; b.write_text(original)
     setup.YES = True
-    errors = iter(["", "bindings.lua:3: attempt to call nil"])
-    def run(*a, **k):
-        out = next(errors, "x") if "configerrors" in a else ("[]" if "binds" in a else "")
-        return type("R", (), {"stdout": out})()
-    monkeypatch.setattr(setup, "run", run)
+    fake_hypr(setup, monkeypatch, errors=("", "bindings.lua:3: attempt to call nil"))
     setup.add_keys()
     assert b.read_text() == original
+
+
+def test_keys_rolled_back_when_they_dont_appear(setup, monkeypatch):
+    """Review F7: pcall hides errors inside the keys file, so check the binds really exist."""
+    b = setup.BINDINGS; original = 'o.bind("SUPER + RETURN", "Terminal", "foot")\n'; b.write_text(original)
+    setup.YES = True
+    fake_hypr(setup, monkeypatch, binds_after="[]")
+    setup.add_keys()
+    assert b.read_text() == original
+
+
+def test_keys_not_added_when_binds_unreadable(setup, monkeypatch):
+    b = setup.BINDINGS; b.write_text("")
+    monkeypatch.setattr(setup, "run", lambda *a, **k: type("R", (), {"stdout": "not json"})())
+    setup.YES = True
+    setup.add_keys()
+    assert setup.MARK not in b.read_text()
 
 
 def test_keys_refused_when_super_r_is_taken(setup, monkeypatch):
@@ -101,3 +135,75 @@ def test_old_read_aloud_keys_are_not_conflicts(setup, monkeypatch):
                         {"modmask": 65, "key": "R", "arg": "252", "description": "Stop reading aloud"}])
     monkeypatch.setattr(setup, "run", lambda *a, **k: type("R", (), {"stdout": binds})())
     assert setup.key_conflicts() == []
+
+
+def test_backups_never_overwrite_each_other(setup):
+    """Review F3: migrate + add-keys in one run used to overwrite the first backup."""
+    f = setup.BINDINGS; f.write_text("original\n")
+    first = setup.backup(f); f.write_text("changed\n"); second = setup.backup(f)
+    assert first != second and first.read_text() == "original\n"
+
+
+def test_symlinked_config_stays_a_symlink(setup, tmp_path):
+    """Review F5: dotfiles managers keep config files as symlinks."""
+    real = tmp_path / "dotfiles/bindings.lua"; real.parent.mkdir(); real.write_text("x\n"); real.chmod(0o600)
+    setup.BINDINGS.symlink_to(real)
+    setup.write(setup.BINDINGS, "y\n")
+    assert setup.BINDINGS.is_symlink() and real.read_text() == "y\n" and oct(real.stat().st_mode & 0o777) == "0o600"
+
+
+def test_uninstall_deletes_only_what_setup_made(setup, monkeypatch):
+    """Review F4: READ_ALOUD_HOME may hold other things."""
+    (setup.APP / "venv/bin").mkdir(parents=True); (setup.APP / "models").mkdir()
+    (setup.APP / "my-notes.txt").write_text("keep me")
+    monkeypatch.setattr(setup, "run", lambda *a, **k: type("R", (), {"stdout": ""})())
+    monkeypatch.setattr(setup, "ask", lambda q, default=True: True)
+    setup.uninstall()
+    assert (setup.APP / "my-notes.txt").read_text() == "keep me" and not (setup.APP / "venv").exists()
+
+
+def test_uninstall_with_yes_keeps_the_engine(setup, monkeypatch):
+    (setup.APP / "venv").mkdir(parents=True)
+    monkeypatch.setattr(setup, "run", lambda *a, **k: type("R", (), {"stdout": ""})())
+    setup.YES = True
+    setup.uninstall()
+    assert (setup.APP / "venv").exists()
+
+
+def test_hand_edited_window_rule_is_left_alone(setup):
+    """Review F6: a one-line or reformatted rule must never eat the user's following lines."""
+    h = setup.HYPR / "hyprland.lua"
+    h.write_text('o.window("^io\\\\.github\\\\.emostomper\\\\.ReadAloud$", { float = true, pin = true })\n'
+                 'o.config({ general = { gaps_in = 5 } })\n'
+                 'o.window("^foo$", {\n  float = true,\n})\n')
+    edits = {f.name: (d, p) for f, d, p in setup.old_install_edits()}
+    assert edits["hyprland.lua"] == ([0], "")             # only the one-line rule
+    h.write_text('o.window("^io\\\\.github\\\\.emostomper\\\\.ReadAloud$", {\n  float = true,\n'
+                 '  -- my note\n  pin = true,\n})\no.config({})\n')
+    d, problem = {f.name: (d, p) for f, d, p in setup.old_install_edits()}["hyprland.lua"]
+    assert problem                                         # not a clean block: reported, not edited
+
+
+def test_split_bind_is_left_alone(setup):
+    b = setup.HYPR / "bindings.lua"
+    b.write_text('local read_aloud = os.getenv("HOME") .. "/.local/bin/read-aloud"\n'
+                 'o.bind("SUPER + R", "Read aloud (selection / page / file)",\n  read_aloud .. " --context")\n')
+    d, problem = {f.name: (d, p) for f, d, p in setup.old_install_edits()}["bindings.lua"]
+    assert problem
+
+
+def test_migration_rolled_back_on_hyprland_error(setup, monkeypatch):
+    b = setup.HYPR / "bindings.lua"; b.write_text(OLD_BINDINGS)
+    errs = iter(["", "bindings.lua:9: something broke"])
+    monkeypatch.setattr(setup, "run", lambda *a, **k: type("R", (), {"stdout": next(errs, "") if "configerrors" in a else ""})())
+    monkeypatch.setattr(setup.time, "sleep", lambda s: None)
+    setup.YES = True
+    setup.migrate()
+    assert b.read_text() == OLD_BINDINGS
+
+
+def test_config_outside_home_needs_a_yes(setup, monkeypatch, tmp_path):
+    monkeypatch.setattr(setup, "CONFIG_DIR", Path("/home/someone-else/.config"))
+    assert setup.config_outside_home()
+    setup.YES = True
+    assert setup.ask("Change files there?", default=False) is False

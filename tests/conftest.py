@@ -48,7 +48,9 @@ class FakeDesktop:
         self.in_address_bar = False
 
     def wl_copy(self, args, data):
-        class R: stdout = b""
+        class R:
+            stdout = b""
+            returncode = 0
         if "--clear" in args:
             self.clip = {}
             return R
@@ -68,13 +70,13 @@ class FakeDesktop:
                 return v
         return b""
 
-    def sh_bytes(self, *cmd):
+    def sh_bytes(self, *cmd, timeout=None):
         if cmd[:2] == ("wl-paste", "--type") or (cmd[0] == "wl-paste" and "--type" in cmd):
             mime = cmd[cmd.index("--type") + 1]
             return self.text() if mime == "text" else self.clip.get(mime, b"")
         raise AssertionError(cmd)
 
-    def sh(self, *cmd, **kw):
+    def sh(self, *cmd, timeout=None, **kw):
         if cmd[0] == "hyprctl" and cmd[1] == "eval":
             lua = cmd[2]
             key = lua.split('key = "')[1].split('"')[0]
