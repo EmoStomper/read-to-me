@@ -42,3 +42,12 @@ def test_not_a_zip(ra, tmp_path):
     f = tmp_path / "fake.epub"; f.write_text("nope")
     with pytest.raises(ra.Fail, match="damaged"):
         ra.check_zip(f)
+
+
+def test_set_voice_keeps_the_rest_of_the_config(ra):
+    ra.CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    ra.CONFIG.write_text('# mine\nvoice = "af_heart"   \nspeed = 1.2\n')
+    ra.set_voice("bf_emma")
+    assert ra.CONFIG.read_text() == '# mine\nvoice = "bf_emma"\nspeed = 1.2\n'
+    with pytest.raises(ra.Fail):
+        ra.set_voice('x"; rm -rf ~')

@@ -29,7 +29,7 @@ PDFs are read in column order with running headers, footers and page numbers rem
 |---|---|
 | **Super + R** | Read · press again to pause / resume |
 | **Super + Shift + R** | Stop (remembers where you were) |
-| **Super + Alt + R** | Menu: pause, back/forward a sentence, faster/slower, restart, voice, show player |
+| **Super + Alt + R** | Menu (Omarchy's own): pause, back/forward a sentence, faster/slower, restart, voice, show player |
 | Media play/pause key | Pause / resume (MPRIS) |
 | Click or drag the player's progress line | Jump anywhere — also works after Stop, to get back where you were |
 
@@ -41,13 +41,37 @@ Long articles and books resume where you stopped; *Restart* in the menu starts o
 
 ## Install
 
+Read Aloud is an [Omarchy plugin](https://github.com/omacom/omarchy-plugin-marketplace). First the system packages it uses:
+
 ```bash
-git clone https://github.com/EmoStomper/read-aloud.git ~/Projects/read-aloud
-cd ~/Projects/read-aloud
-./install.sh --omarchy
+sudo pacman -S --needed mpv wl-clipboard poppler libnotify uv curl python-gobject gtk4
 ```
 
-Needs `mpv wl-clipboard poppler libnotify uv python-gobject gtk4` (the installer tells you what's missing). It creates a Python 3.12 environment in `~/.local/share/read-aloud`, downloads the Kokoro model (~330 MB, SHA-256 verified), links `read-aloud` and `read-aloud-gui` into `~/.local/bin`, and adds the *Open With* entry. `--omarchy` also adds the keybindings, the highlight watcher, the player window rule and the menu, backing up each file it touches. Re-run any time; `git pull` updates the installed copy because the source is symlinked.
+Then add the plugin and run its setup once:
+
+```bash
+omarchy plugin add https://github.com/EmoStomper/read-aloud --enable
+~/.config/omarchy/plugins/io.github.emostomper.read-aloud/bin/read-aloud-setup
+```
+
+Setup checks everything before it changes anything, then:
+
+- creates a Python 3.12 environment in `~/.local/share/read-aloud` from hash-locked packages, and downloads the Kokoro voice (~330 MB, SHA-256 verified). About 1.2 GB in all.
+- links `read-aloud`, `read-aloud-gui` and `read-aloud-setup` into `~/.local/bin`, and adds *Open With → Read Aloud* for documents (never as the double-click default).
+- **asks** before adding the keys. If you say yes, it adds one line to `~/.config/hypr/bindings.lua` that loads the plugin's [`hypr/read-aloud.lua`](hypr/read-aloud.lua) (Super+R, Super+Shift+R, Super+Alt+R and the player's window rule). It backs the file up first, undoes the change if Hyprland reports an error, and won't touch keys you already use for something else.
+
+The plugin's background service only watches when text gets highlighted (not what), so Super+R can tell a fresh highlight from a stale one. Nothing else runs until you press a key.
+
+Updates: `omarchy plugin update io.github.emostomper.read-aloud`, then run `read-aloud-setup` again (safe to repeat).
+
+## Remove
+
+```bash
+read-aloud-setup --uninstall
+omarchy plugin remove io.github.emostomper.read-aloud
+```
+
+The first removes the keys line, the launchers and the *Open With* entry, and asks before deleting the speech engine and your settings. If you only remove the plugin, the keys line in `bindings.lua` just stops doing anything.
 
 ## Command line
 
@@ -61,6 +85,7 @@ read-aloud --out article.wav URL            # save audio instead of playing
 read-aloud --pause | --stop | --back | --forward | --faster | --slower | --status | --restart
 read-aloud --player                         # open the player window
 read-aloud --voices                         # list voices
+read-aloud --set-voice bf_emma              # change the voice
 ```
 
 ## Configuration

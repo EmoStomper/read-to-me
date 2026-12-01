@@ -1,0 +1,4 @@
+#!/bin/sh
+# Read Aloud setup: speech engine, voice model, launchers, and (with your yes) the Super+R keys.
+HERE=$(dirname "$(readlink -f "$0")")
+exec /usr/bin/python3 "$HERE/../src/read_aloud_setup.py" "$@"

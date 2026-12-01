@@ -16,13 +16,13 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
 RUN = (Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR")
        else Path.home() / ".cache/read-aloud/run") / "read-aloud"
-CLI = str(Path.home() / ".local/bin/read-aloud")
+CLI = str(Path(__file__).resolve().parent.parent / "bin" / "read-aloud")   # next to us, in the plugin
 APP_ID = "io.github.emostomper.ReadAloud"
-STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "read-aloud"
+STATE = Path((os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")) / "read-aloud"
 POSITIONS = STATE / "positions.json"
 VOLUME = STATE / "volume"                     # 0–100, remembered; read-aloud starts mpv at this volume
 STOPPED_FOR = 2 * 3600        # offer to resume something stopped within the last 2 hours
-THEME = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omarchy/current/theme"
+THEME = Path((os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")) / "omarchy/current/theme"
 FALLBACK = {"background": "#0E2A2E", "foreground": "#EAF6EF", "accent": "#FFB86B",
             "lighter_background": "#1B4247", "dark_foreground": "#7FA8A0"}
 

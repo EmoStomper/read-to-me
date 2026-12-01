@@ -12,18 +12,19 @@ Controls while reading:
   --pause  --stop  --faster  --slower  --back  --forward  --status  --restart (ignore saved position)
   --seek N (go to sentence N)  --resume (continue the last thing read, even after --stop)
   --player                                   open the floating player window (read-aloud-gui)
+  --menu                                     the Super+Alt+R menu;  --set-voice bf_emma  change the voice
 Options: --voice af_heart (see --voices), --speed 1.0. Config: ~/.config/read-aloud/config.toml
 """
 import argparse, fcntl, hashlib, json, os, queue, re, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
 
-HOME = Path(os.environ.get("READ_ALOUD_HOME", Path.home() / ".local/share/read-aloud"))
+HOME = Path((os.environ.get("READ_ALOUD_HOME") or Path.home() / ".local/share/read-aloud"))
 MODEL = HOME / "models" / "kokoro-v1.0.onnx"
 VOICES = HOME / "models" / "voices-v1.0.bin"
 RUN = (Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR")
        else Path.home() / ".cache/read-aloud/run") / "read-aloud"        # never a shared /tmp
-STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "read-aloud"
-CONFIG = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "read-aloud" / "config.toml"
+STATE = Path((os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")) / "read-aloud"
+CONFIG = Path((os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")) / "read-aloud" / "config.toml"
 PIDFILE, SOCK, SESSION, SELFILE = RUN / "pid", RUN / "mpv.sock", RUN / "session.json", RUN / "selection.json"
 CONSUMED = RUN / "selection-consumed"                    # highlights marked before this time were already read
 ARMED = RUN / "armed.json"                               # first Super+R that would read the clipboard: {time, sig}
@@ -38,6 +39,7 @@ PENDING = RUN / "pending.json"                           # a jump that is still 
 READERS = RUN / "readers"                                # one file per live reader's process group
 GEN = RUN / "gen"                                        # bumped by every jump/stop; stale loaders give up
 REPLAY = RUN / "replay.json"                             # last text read, so the player can seek/resume after Stop
+BIN = Path(__file__).resolve().parent.parent / "bin"     # our launchers, next to src/ in the plugin folder
 RATE = 24000
 DEFAULTS = {"voice": "af_heart", "speed": 1.0, "threads": 3, "announce_author": True, "skip_code": True,
             "resume": True, "selection_max_age": 600, "pdf_layout": False, "show_player": True}
@@ -966,9 +968,7 @@ def tts(cfg):
 
 def open_player(auto=False):
     """Open the floating player (single instance: a second call just raises the existing window)."""
-    import shutil
-    gui = shutil.which("read-aloud-gui") or str(Path.home() / ".local/bin/read-aloud-gui")
-    subprocess.Popen([gui] + (["--auto"] if auto else []),
+    subprocess.Popen([str(BIN / "read-aloud-gui")] + (["--auto"] if auto else []),
                      start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -1072,6 +1072,54 @@ def speak(title, chunks, key, cfg, restart=False, start=None, gen=None, sources=
         cleanup_own()
 
 
+# ---------------------------------------------------------------- menu (Super+Alt+R) and voice
+
+MENU = [("󰐊", "Read highlight / page / file", "--context"), ("󰅌", "Read clipboard", "--clipboard"),
+        ("󰏤", "Pause / resume", "--pause"), ("󰓛", "Stop", "--stop"), ("󰒮", "Back a sentence", "--back"),
+        ("󰒭", "Forward a sentence", "--forward"), ("󰓅", "Faster", "--faster"), ("󰾆", "Slower", "--slower"),
+        ("󰑐", "Restart from the beginning", "--restart"), ("󰋼", "What's playing", "--status"),
+        ("󰕾", "Show player", "--player"), ("󰗊", "Voice", None)]
+VOICE_MENU = [("af_heart", "Heart (US, female)"), ("af_bella", "Bella (US, female)"),
+              ("am_michael", "Michael (US, male)"), ("am_fenrir", "Fenrir (US, male)"),
+              ("bf_emma", "Emma (British, female)"), ("bm_george", "George (British, male)")]
+
+
+def pick(prompt, options, selected=None):
+    """Omarchy's own menu (omarchy-menu-select); returns the chosen label, or "" if dismissed."""
+    extra = ["--", "--selected", selected] if selected else []
+    r = subprocess.run(["omarchy-menu-select", prompt, *options, *extra], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def menu(cfg):
+    choice = pick("Read Aloud", [f"{icon}\t{label}" for icon, label, _ in MENU])
+    flag = next((f for _, label, f in MENU if label == choice), "")
+    if choice == "Voice":
+        labels = {label: v for v, label in VOICE_MENU}
+        current = next((label for v, label in VOICE_MENU if v == cfg["voice"]), None)
+        voice = labels.get(pick("Voice", list(labels), current))
+        if voice:
+            set_voice(voice)
+    elif flag:
+        subprocess.Popen([str(BIN / "read-aloud"), flag], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def set_voice(voice):
+    """Change the voice in config.toml, keeping everything else in the file as it is."""
+    if not re.fullmatch(r"[a-z]{2}_[a-z]+", voice):
+        raise Fail(f"Not a voice name: {voice}")
+    text = CONFIG.read_text() if CONFIG.exists() else ""
+    line = f'voice = "{voice}"'
+    text, n = re.subn(r"(?m)^voice\s*=.*$", line, text)
+    if not n:
+        text = line + "\n" + text
+    CONFIG.parent.mkdir(parents=True, exist_ok=True)
+    tmp = CONFIG.with_name(".config.toml.tmp"); tmp.write_text(text); os.replace(tmp, CONFIG)
+    label = dict(VOICE_MENU).get(voice, voice)
+    notify(f"Voice: {label}")
+
+
 # ---------------------------------------------------------------- main
 
 def tidy_runtime():
@@ -1099,6 +1147,8 @@ def main():
     ap.add_argument("--text", help="read this text (a single link is read as that page; never opened as a file)")
     ap.add_argument("--seek", type=int)
     ap.add_argument("--voice")
+    ap.add_argument("--set-voice")
+    ap.add_argument("--menu", action="store_true")
     ap.add_argument("--speed", type=float)
     a = ap.parse_args()
     os.umask(0o077)
@@ -1115,6 +1165,14 @@ def main():
 
     if a.help:
         print(__doc__); return
+    if a.menu:
+        menu(cfg); return
+    if a.set_voice:
+        try:
+            set_voice(a.set_voice)
+        except Fail as e:
+            notify(str(e)); sys.exit(1)
+        return
     if a.mark_selection:
         mark_selection(); return
     if a.player:

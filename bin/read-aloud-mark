@@ -1,0 +1,10 @@
+#!/bin/sh
+# Called by `wl-paste --primary --watch` (Service.qml) for every new highlight: note when, and in which window,
+# so Super+R ignores stale highlights. Small and Python-free because it runs on every selection change.
+cat >/dev/null                                   # the highlighted text itself is never stored
+RUN="${XDG_RUNTIME_DIR:-$HOME/.cache/read-aloud/run}/read-aloud"
+umask 077
+mkdir -p "$RUN"
+addr=$(hyprctl activewindow -j 2>/dev/null | sed -n 's/^ *"address": *"\(0x[0-9a-fA-F]*\)".*/\1/p' | head -n1)
+printf '{"time": %s, "address": "%s"}\n' "$(date +%s.%N)" "$addr" > "$RUN/.selection.$$" &&
+  mv -f "$RUN/.selection.$$" "$RUN/selection.json"
