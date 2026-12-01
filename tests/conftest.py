@@ -33,12 +33,15 @@ class FakeDesktop:
         self.selected, self.url, self.focus_after_first_key = selected, url, None
         monkeypatch.setattr(ra, "sh", self.sh)
         monkeypatch.setattr(ra, "sh_bytes", self.sh_bytes)
+        monkeypatch.setattr(ra, "sh_status", self.sh_status)
+        self.clipboard_answers = True
         monkeypatch.setattr(ra, "active_window", lambda: dict(self.window))
         monkeypatch.setattr(ra, "is_playing", lambda: False)
         real_run = ra.subprocess.run
         def run(cmd, *a, **kw):
             if cmd[0] == "wl-copy":
                 return self.wl_copy(cmd[1:], kw.get("input", b""))
+            assert cmd[0] not in ("wl-paste", "hyprctl", "notify-send"), f"test reached the real desktop: {cmd}"
             return real_run(cmd, *a, **kw)
         monkeypatch.setattr(ra.subprocess, "run", run)
         real_send = ra.send_shortcut
@@ -63,6 +66,12 @@ class FakeDesktop:
         if "--sensitive" in args:
             self.clip["x-kde-passwordManagerHint"] = b"secret"
         return R
+
+    def sh_status(self, *cmd, timeout=None):
+        if not self.clipboard_answers:
+            return None
+        out = self.sh(*cmd)
+        return (0, out, "") if out else (1, "", "Nothing is copied\n")
 
     def text(self):
         for t, v in self.clip.items():
@@ -96,7 +105,7 @@ class FakeDesktop:
             return "ok"
         if cmd[0] == "wl-paste":
             if "--list-types" in cmd:
-                return "" if "--primary" in cmd else "\n".join(self.clip)
+                return ("text/plain" if self.primary else "") if "--primary" in cmd else "\n".join(self.clip)
             if "--primary" in cmd:
                 return self.primary.decode()
             if "--type" in cmd:

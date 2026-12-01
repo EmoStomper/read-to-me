@@ -70,6 +70,11 @@ def write(path, text):
     os.replace(tmp, target)
 
 
+def restore(path, saved):
+    """Put a backup back byte for byte (line endings included), through a symlink if there is one."""
+    shutil.copyfile(saved, path.resolve())
+
+
 def run(*cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
@@ -212,7 +217,13 @@ def undo_open_with_defaults():
     if mimeapps.exists():
         lines = mimeapps.read_text().splitlines()
         ours_ = {f"{m}={app}" for m, app in record.items()} | {f"{m}={app};" for m, app in record.items()}
-        kept = [l for l in lines if l.strip() not in ours_]
+        kept, section = [], ""
+        for l in lines:                                  # only in [Default Applications], where setup wrote them
+            if l.strip().startswith("["):
+                section = l.strip()
+            if section == "[Default Applications]" and l.strip() in ours_:
+                continue
+            kept.append(l)
         if kept != lines:
             backup(mimeapps)
             write(mimeapps, "\n".join(kept) + "\n")
@@ -328,16 +339,22 @@ def migrate():
         if f == MENU_EXT and not jsonc_ok(text):
             print(f"    Couldn't safely edit {f}; left unchanged. Remove the \"readaloud\" entries by hand.")
             continue
-        saved = backup(f)
-        backups.append((f, saved))
-        print(f"    {f.name}: backup {saved.name}")
-        write(f, text)
+        try:
+            saved = backup(f)
+            backups.append((f, saved))
+            print(f"    {f.name}: backup {saved.name}")
+            write(f, text)
+        except OSError as e:
+            for done, b in backups:
+                restore(done, b)
+            print(f"Couldn't write {f} ({e.strerror}), so every change was undone. Nothing was removed.")
+            return
     run("hyprctl", "reload")
     time.sleep(1)
     after = config_errors()
     if after and after != before:
         for f, saved in backups:
-            write(f, saved.read_text())
+            restore(f, saved)
         run("hyprctl", "reload")
         print(f"Hyprland reported an error after the change, so all of it was undone:\n{after}")
         return
@@ -375,11 +392,17 @@ def read_binds():
         return None
 
 
+NEW_KEYS = {64: "Read aloud (highlight / page / file)", 65: "Stop reading aloud", 72: "Read Aloud menu"}
+
+
+def any_read_aloud_binds():
+    return any(re.search(r"read(ing)? aloud", b.get("description", ""), re.I) for b in read_binds() or [])
+
+
 def our_keys_bound():
-    binds = read_binds() or []
-    ours_ = {b.get("modmask") for b in binds if b.get("key", "").upper() == "R"
-             and re.search(r"read(ing)? aloud", b.get("description", ""), re.I)}
-    return {64, 65, 72} <= ours_
+    """The keys from hypr/read-aloud.lua are loaded (Super+R's description differs from the old install's)."""
+    binds = {(b.get("modmask"), b.get("description")) for b in read_binds() or [] if b.get("key", "").upper() == "R"}
+    return all((mask, desc) in binds for mask, desc in NEW_KEYS.items())
 
 
 def config_errors():
@@ -394,6 +417,14 @@ def add_keys():
     if conflicts is None:
         print("Couldn't read Hyprland's current keys (is Hyprland running?), so the keys weren't added. "
               "Run read-aloud-setup --keys later.")
+        return
+    for _ in range(10):                                  # just migrated: give Hyprland a moment to drop old keys
+        if not any_read_aloud_binds():
+            break
+        time.sleep(0.3)
+    else:
+        print("Read Aloud's keys from the older install are still loaded. Remove those lines first (run "
+              "read-aloud-setup --keys and say yes to removing them), so Super+R doesn't run twice.")
         return
     if conflicts:
         print("These keys are already used, so Read Aloud won't add its own:")
@@ -418,7 +449,7 @@ def add_keys():
             break
     after = config_errors()
     if (after and after != before) or not bound:
-        write(BINDINGS, saved.read_text())
+        restore(BINDINGS, saved)
         run("hyprctl", "reload")
         why = after if after and after != before else "the keys didn't appear in Hyprland after loading the file"
         print(f"The keys didn't work, so the change was undone ({why}).")

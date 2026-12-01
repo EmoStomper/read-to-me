@@ -207,3 +207,40 @@ def test_config_outside_home_needs_a_yes(setup, monkeypatch, tmp_path):
     assert setup.config_outside_home()
     setup.YES = True
     assert setup.ask("Change files there?", default=False) is False
+
+
+def test_n6_no_new_keys_on_top_of_old_ones(setup, monkeypatch):
+    b = setup.BINDINGS; b.write_text("")
+    old = json.dumps([{"modmask": 64, "key": "R", "arg": "248", "description": "Read aloud (selection / page / file)"}])
+    monkeypatch.setattr(setup, "run", lambda *a, **k: type("R", (), {"stdout": old if "binds" in a else ""})())
+    monkeypatch.setattr(setup.time, "sleep", lambda s: None)
+    setup.YES = True
+    setup.add_keys()
+    assert setup.MARK not in b.read_text()
+
+
+def test_n7_uninstall_keeps_users_own_mime_lines(setup, monkeypatch):
+    setup.MIME_RECORD.parent.mkdir(parents=True, exist_ok=True)
+    setup.MIME_RECORD.write_text(json.dumps({"text/markdown": "typora.desktop"}))
+    m = setup.CONFIG_DIR / "mimeapps.list"
+    m.write_text("[Added Associations]\ntext/markdown=typora.desktop;\n\n[Default Applications]\n"
+                 "text/markdown=typora.desktop\n")
+    setup.undo_open_with_defaults()
+    assert m.read_text() == "[Added Associations]\ntext/markdown=typora.desktop;\n\n[Default Applications]\n"
+
+
+def test_n8_failed_write_undoes_the_whole_migration(setup, monkeypatch):
+    b = setup.HYPR / "bindings.lua"; b.write_text(OLD_BINDINGS)
+    a = setup.HYPR / "autostart.lua"
+    a_text = "x\n-- Read Aloud: watcher\no.launch_on_start(\"wl-paste --primary --watch read-aloud --mark-selection\")\n"
+    a.write_text(a_text)
+    real_write = setup.write
+    def write(path, text):
+        if path.name == "autostart.lua":
+            raise PermissionError(13, "Permission denied")
+        real_write(path, text)
+    monkeypatch.setattr(setup, "write", write)
+    monkeypatch.setattr(setup, "run", lambda *a, **k: type("R", (), {"stdout": ""})())
+    setup.YES = True
+    setup.migrate()
+    assert b.read_text() == OLD_BINDINGS and a.read_text() == a_text

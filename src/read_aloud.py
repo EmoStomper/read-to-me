@@ -410,6 +410,15 @@ def sh(*cmd, timeout=5, **kw):
         return ""
 
 
+def sh_status(*cmd, timeout=5):
+    """(return code, stdout, stderr), or None if the tool didn't answer in time."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return None
+
+
 def sh_bytes(*cmd, timeout=5):
     try:
         return subprocess.run(cmd, capture_output=True, timeout=timeout).stdout
@@ -478,8 +487,15 @@ def wait_for_release(timeout=1.5):
     time.sleep(0.25)                                  # let the user lift Super+R
 
 
-def clip_types(primary=False):
-    return sh("wl-paste", "--list-types", *(["--primary"] if primary else [])).split()
+def clip_types(primary=False, strict=False):
+    """The clipboard's types. With strict=True, None when the clipboard didn't answer (as opposed to empty)."""
+    r = sh_status("wl-paste", "--list-types", *(["--primary"] if primary else []))
+    if r is None:
+        return None if strict else []
+    code, out, err = r
+    if code != 0 and strict and not re.search(r"Nothing is copied|No selection", err):
+        return None
+    return out.split()
 
 
 def has_text(types):
@@ -487,10 +503,27 @@ def has_text(types):
 
 
 def clip_signature(types=None):
-    """Changes whenever anything new is copied. Binary content is not read for this."""
+    """Changes whenever anything new is copied. Binary content is not read for this, and nothing at all is read
+    from a clipboard marked private."""
     types = clip_types() if types is None else types
-    digest = hashlib.sha256(sh_bytes("wl-paste", "--no-newline", "--type", "text")).hexdigest() if has_text(types) else ""
+    readable = has_text(types) and PRIVATE_HINT not in types
+    digest = hashlib.sha256(sh_bytes("wl-paste", "--no-newline", "--type", "text")).hexdigest() if readable else ""
     return [sorted(types), digest]
+
+
+def image_digest(types):
+    images = [t for t in types if t.startswith("image/")]
+    return hashlib.sha256(sh_bytes("wl-paste", "--type", images[0], timeout=10)).hexdigest() if images else ""
+
+
+PRIVATE_HINT = "x-kde-passwordManagerHint"
+# Types that only describe where a copy came from; losing them on restore changes nothing a paste uses.
+SOURCE_INFO = re.compile(r"^(chromium/x-|text/x-moz-url-priv|application/x-moz-nativehtml|text/_moz_htmlcontext|"
+                         r"text/_moz_htmlinfo|application/x-qt-image$|SAVE_TARGETS$|TARGETS$|MULTIPLE$|TIMESTAMP$)")
+
+
+def is_text_type(t):
+    return t.startswith("text/") and t not in ("text/uri-list",) or t in ("UTF8_STRING", "STRING", "TEXT")
 
 
 class ClipboardUnsafe(Exception):
@@ -498,31 +531,36 @@ class ClipboardUnsafe(Exception):
 
 
 def clip_save(types):
-    """What is on the clipboard now, in a form that can be put back: (mime or "text", bytes),
-    None when it is empty, or ClipboardUnsafe when it can't be put back (then no keys are sent)."""
+    """What is on the clipboard now, in a form that can be put back exactly: (mime or "text", bytes), None when
+    it is empty, or ClipboardUnsafe when it can't be put back exactly (then no keys are sent). Allowed: text
+    (formatting comes back as plain text), a single image, or a plain file list. Anything mixed is refused."""
+    if types is None:
+        raise ClipboardUnsafe("no answer")               # the clipboard didn't answer: don't copy over it
     if not types:
         return None
-    if is_private(types):
+    if PRIVATE_HINT in types and is_private(types):
         raise ClipboardUnsafe("private")                 # a password is never copied over, saved or restored
-    if "x-special/gnome-copied-files" in types:          # files copied or cut in a GTK file manager: keeps "cut"
-        return "x-special/gnome-copied-files", sh_bytes("wl-paste", "--type", "x-special/gnome-copied-files")
-    if "text/uri-list" in types:
-        if any("cutselection" in t for t in types):      # a cut in Dolphin/Qt: the pending move can't be restored
-            raise ClipboardUnsafe("cut files")
-        return "text/uri-list", sh_bytes("wl-paste", "--type", "text/uri-list")
-    if has_text(types):                                  # plain or rich text: put back as plain text
-        return "text", sh_bytes("wl-paste", "--no-newline", "--type", "text")
-    images = [t for t in types if t.startswith("image/")]
-    if images:
-        data = sh_bytes("wl-paste", "--type", images[0], timeout=10)
-        if data and len(data) <= 64 * 1024 * 1024:
-            return images[0], data
-    raise ClipboardUnsafe("unknown")                     # app data (layers, nodes...) or a huge image
+    kinds = [t for t in types if not SOURCE_INFO.match(t) and t != PRIVATE_HINT]
+    if kinds and all(is_text_type(t) for t in kinds):
+        mime, data = "text", sh_bytes("wl-paste", "--no-newline", "--type", "text")
+    elif kinds and all(t.startswith("image/") for t in kinds):
+        mime = "image/png" if "image/png" in kinds else kinds[0]
+        data = sh_bytes("wl-paste", "--type", mime, timeout=10)
+        if len(data) > 64 * 1024 * 1024:
+            raise ClipboardUnsafe("big image")
+    elif "text/uri-list" in kinds and all(t == "text/uri-list" or is_text_type(t) for t in kinds):
+        mime, data = "text/uri-list", sh_bytes("wl-paste", "--type", "text/uri-list")
+    else:
+        raise ClipboardUnsafe("mixed")                   # image + text, files from a file manager, app data...
+    if not data:
+        raise ClipboardUnsafe("no answer")               # the owning app didn't hand it over in time
+    return mime, data
 
 
 def clip_restore(saved):
-    """Put the earlier clipboard back. Marked sensitive so clipboard history doesn't record it a second time;
-    wl-clipboard older than 2.3 has no --sensitive, so try again without it."""
+    """Put the earlier clipboard back. Marked sensitive so clipboard history doesn't record it a second time.
+    wl-copy leaves a process running to serve the clipboard, so its output is not captured (that would wait
+    for it). Older wl-clipboard without --sensitive fails at once; only then is it retried without."""
     if not saved:
         return
     mime, data = saved
@@ -530,35 +568,47 @@ def clip_restore(saved):
     for extra in (["--sensitive"], []):
         try:
             if subprocess.run(["wl-copy", *extra, *args], input=data, timeout=5,
-                              capture_output=True).returncode == 0:
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
                 break
         except subprocess.TimeoutExpired:
-            pass
-    try:
-        write_json(RUN / "restored.json", clip_signature())
-    except Exception:
+            break                                        # it may have worked; never copy a second time
+    try:                                                 # what *we* wrote, so is_private can recognise it
+        write_json(RUN / "restored.json", {"mime": mime, "sha": hashlib.sha256(data).hexdigest(),
+                                           "time": time.time()})
+    except OSError:
         pass
 
 
 def is_private(types):
-    """The clipboard came from a password manager (or anything else marked sensitive), and not from our own
-    restore. A private clipboard is never restored by us (no keys are sent over it), so our restores never
-    carry a password."""
-    if "x-kde-passwordManagerHint" not in types:
+    """The clipboard is marked sensitive by a password manager, and isn't the copy Read Aloud itself put back.
+    Read Aloud never restores a private clipboard, so a match on the exact bytes it wrote is safe."""
+    if PRIVATE_HINT not in types:
         return False
     try:
-        return json.loads((RUN / "restored.json").read_text()) != clip_signature(types)
+        mine = json.loads((RUN / "restored.json").read_text())
     except (FileNotFoundError, json.JSONDecodeError):
         return True
+    if time.time() - mine.get("time", 0) > 3600:
+        return True
+    if mine.get("mime") == "text":
+        if not has_text(types):
+            return True
+        data = sh_bytes("wl-paste", "--no-newline", "--type", "text")
+    else:
+        if has_text(types) or mine.get("mime") not in types:
+            return True
+        data = sh_bytes("wl-paste", "--type", mine["mime"], timeout=10)
+    return hashlib.sha256(data).hexdigest() != mine.get("sha")
 
 
 def grab_via_clipboard(win, steps, mime=None):
     """Press keys that copy something, read what they copied, then put the earlier clipboard back.
     The clipboard is never cleared: if nothing new was copied, it is left exactly as it was. If the earlier
     clipboard can't be put back exactly (private, app data, cut files), no keys are sent: ClipboardUnsafe."""
-    types = clip_types()
+    types = clip_types(strict=True)
     saved = clip_save(types)
     before = clip_signature(types)
+    image_only = saved is not None and saved[0].startswith("image/")
     changed, sent, got = False, False, b""
     try:
         for mods, key, delay in steps:
@@ -580,7 +630,8 @@ def grab_via_clipboard(win, steps, mime=None):
         if sent and not changed:
             time.sleep(0.3)                              # one last look for a late copy
             try:
-                changed = clip_signature() != before
+                now = clip_types()
+                changed = clip_signature(now) != before or (image_only and image_digest(now) != image_digest(types))
             except Exception:
                 changed = True                           # can't tell what happened: put the old clipboard back
         if changed:
@@ -622,14 +673,26 @@ def consumed_time():
         return 0.0
 
 
+def is_private_copy(text):
+    """The text is what a password manager just put on the clipboard (some mirror it to the primary selection
+    without marking that copy). Compared by hash in memory only."""
+    types = clip_types()
+    if PRIVATE_HINT not in types or not is_private(types):
+        return False
+    secret = sh_bytes("wl-paste", "--no-newline", "--type", "text")
+    return hashlib.sha256(secret.strip()).digest() == hashlib.sha256(text.strip().encode()).digest()
+
+
 def fresh_selection(cfg, win):
+    if PRIVATE_HINT in clip_types(primary=True):         # KeePassXC also puts passwords on the primary selection
+        return ""
     sel = ""
     for _ in range(3):                                  # primary reads are occasionally empty for a moment
         sel = sh("wl-paste", "--primary", "--no-newline").strip()
         if sel and sel != "Nothing is copied":
             break
         sel = ""; time.sleep(0.08)
-    if not sel:
+    if not sel or is_private_copy(sel):
         return ""
     try:
         meta = json.loads(SELFILE.read_text())
@@ -653,6 +716,9 @@ def fresh_selection(cfg, win):
 
 def mark_selection():
     sys.stdin.read() if not sys.stdin.isatty() else None
+    if os.environ.get("CLIPBOARD_STATE") == "sensitive" or PRIVATE_HINT in clip_types(primary=True):
+        SELFILE.unlink(missing_ok=True)                  # a private selection never counts as a fresh highlight
+        return
     write_json(SELFILE, {"time": time.time(), "address": active_window().get("address")})
 
 
@@ -1401,7 +1467,10 @@ def main():
         elif a.clipboard:
             sources = clipboard_sources()[0]
         elif a.selection:
-            sources = [text_or_url(sh("wl-paste", "--primary", "--no-newline"))]
+            sel = sh("wl-paste", "--primary", "--no-newline")
+            if PRIVATE_HINT in clip_types(primary=True) or is_private_copy(sel):
+                raise Fail("The highlighted text is marked private (a password manager), so it won't be read.")
+            sources = [text_or_url(sel)]
         elif a.text is not None:
             sources = [text_or_url(a.text)]
         elif a.input:

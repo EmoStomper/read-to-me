@@ -5,6 +5,8 @@ cat >/dev/null                                   # the highlighted text itself i
 RUN="${XDG_RUNTIME_DIR:-$HOME/.cache/read-aloud/run}/read-aloud"
 umask 077
 mkdir -p "$RUN"
+# A password manager's selection (wl-paste reports it as sensitive) never counts as a fresh highlight.
+if [ "$CLIPBOARD_STATE" = "sensitive" ]; then rm -f "$RUN/selection.json"; exit 0; fi
 addr=$(hyprctl activewindow -j 2>/dev/null | sed -n 's/^ *"address": *"\(0x[0-9a-fA-F]*\)".*/\1/p' | head -n1)
 printf '{"time": %s, "address": "%s"}\n' "$(date +%s.%N)" "$addr" > "$RUN/.selection.$$" &&
   mv -f "$RUN/.selection.$$" "$RUN/selection.json"

@@ -86,12 +86,13 @@ def test_f2_app_data_on_clipboard_is_never_copied_over(ra, desk):
     assert d.keys == [] and d.clip == layer
 
 
-def test_f2_cut_files_keep_their_cut(ra, desk):
+def test_f2_file_manager_files_are_never_copied_over(ra, desk):
+    """GTK file copies offer several types wl-copy can't put back together (recheck N5): no keys at all."""
     d = desk(window=BROWSER, selected=b"a paragraph")
     cut = {"x-special/gnome-copied-files": b"cut\nfile:///home/u/a.txt", "text/uri-list": b"file:///home/u/a.txt"}
     d.clip = dict(cut)
-    assert ra.context_source(ra.load_config()) == [("text", "a paragraph")]
-    assert d.clip.get("x-special/gnome-copied-files") == b"cut\nfile:///home/u/a.txt"
+    ra.context_source(ra.load_config())
+    assert d.keys == [] and d.clip == cut
 
 
 def test_f2_qt_cut_files_are_not_copied_over(ra, desk):
@@ -100,3 +101,83 @@ def test_f2_qt_cut_files_are_not_copied_over(ra, desk):
     d.clip = dict(cut)
     ra.context_source(ra.load_config())
     assert d.keys == [] and d.clip == cut
+
+
+
+def test_n1_password_on_primary_selection_is_never_read(ra, desk):
+    """Recheck N1: KeePassXC puts the password on the primary selection too."""
+    import pytest
+    d = desk(window=EDITOR)
+    d.primary = b"hunter2-secret"
+    real = d.sh
+    def sh(*cmd, **kw):
+        if cmd[:2] == ("wl-paste", "--list-types") and "--primary" in cmd:
+            return "text/plain\nx-kde-passwordManagerHint"
+        return real(*cmd, **kw)
+    d.sh = sh
+    ra.sh = sh
+    ra.write_json(ra.SELFILE, {"time": ra.time.time(), "address": EDITOR["address"]})
+    d.clip = {}
+    with pytest.raises(ra.Fail):
+        ra.context_source(ra.load_config())
+    import sys
+    sys.argv = ["read-aloud", "--selection", "--print"]
+    with pytest.raises(SystemExit):
+        ra.main()
+    assert "private" in d.notes[-1]
+
+
+def test_n2_restore_runs_wl_copy_once_without_capturing(ra, desk, monkeypatch):
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    calls = []
+    real = ra.subprocess.run
+    def run(cmd, *a, **kw):
+        if cmd[0] == "wl-copy":
+            calls.append((cmd, kw.get("stdout"), kw.get("stderr"), kw.get("capture_output")))
+        return real(cmd, *a, **kw)
+    monkeypatch.setattr(ra.subprocess, "run", run)
+    ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)])
+    assert len(calls) == 1 and "--sensitive" in calls[0][0]
+    assert calls[0][1] == ra.subprocess.DEVNULL and calls[0][2] == ra.subprocess.DEVNULL and not calls[0][3]
+
+
+def test_n3_password_copied_right_after_a_restore_stays_private(ra, desk):
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)])
+    d.clip = {"text/plain;charset=utf-8": b"hunter2", "x-kde-passwordManagerHint": b"secret"}
+    assert ra.is_private(ra.clip_types())
+
+
+def test_n4_clipboard_that_does_not_answer_is_never_copied_over(ra, desk):
+    import pytest
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"application/x-app": b"data"}
+    d.clipboard_answers = False
+    with pytest.raises(ra.ClipboardUnsafe):
+        ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)])
+    assert d.keys == []
+    d.clipboard_answers = True
+    d.clip = {"text/plain;charset=utf-8": b""}               # the owning app handed over nothing in time
+    with pytest.raises(ra.ClipboardUnsafe):
+        ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)])
+    assert d.keys == []
+
+
+def test_n5_image_with_text_is_never_copied_over(ra, desk):
+    d = desk(window=BROWSER, selected=b"words")
+    mixed = {"image/png": b"PNG", "text/plain;charset=utf-8": b"caption"}
+    d.clip = dict(mixed)
+    import pytest
+    with pytest.raises(ra.ClipboardUnsafe):
+        ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)])
+    assert d.keys == [] and d.clip == mixed
+
+
+def test_browser_copied_text_still_allows_the_page_grab(ra, desk):
+    """Text copied from a web page carries html and browser source info; it comes back as plain text."""
+    d = desk(window=BROWSER)
+    d.clip = {"text/html": b"<b>hi</b>", "text/plain;charset=utf-8": b"hi", "chromium/x-source-url": b"https://x"}
+    assert ra.context_source(ra.load_config()) == [("url", "https://example.com/story")]
+    assert d.text() == b"hi"
