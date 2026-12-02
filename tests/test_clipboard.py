@@ -181,3 +181,22 @@ def test_browser_copied_text_still_allows_the_page_grab(ra, desk):
     d.clip = {"text/html": b"<b>hi</b>", "text/plain;charset=utf-8": b"hi", "chromium/x-source-url": b"https://x"}
     assert ra.context_source(ra.load_config()) == [("url", "https://example.com/story")]
     assert d.text() == b"hi"
+
+
+def test_rich_text_copies_allow_the_page_grab_and_come_back_as_text(ra, desk):
+    """Copies from office apps and editors carry their own formats next to the text: the words come back."""
+    for extra in ({"application/vnd.oasis.opendocument.text": b"ODT"}, {"vscode-editor-data": b"{}"},
+                  {"application/x-openoffice-embed-source-xml;windows_formatname=\"Star Embed Source (XML)\"": b"x"}):
+        d = desk(window=BROWSER)
+        d.clip = {"text/html": b"<p>banana</p>", "text/plain;charset=utf-8": b"banana test 123", **extra}
+        assert ra.context_source(ra.load_config()) == [("url", "https://example.com/story")]
+        assert d.text() == b"banana test 123"
+
+
+def test_app_data_without_text_is_still_refused(ra, desk):
+    import pytest
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"vscode-editor-data": b"{}"}
+    with pytest.raises(ra.ClipboardUnsafe):
+        ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)])
+    assert d.keys == []

@@ -499,7 +499,7 @@ def clip_types(primary=False, strict=False):
     code, out, err = r
     if code != 0 and strict and not re.search(r"Nothing is copied|No selection", err):
         return None
-    return out.split()
+    return [t.strip() for t in out.splitlines() if t.strip()]     # one per line; LibreOffice names have spaces
 
 
 def has_text(types):
@@ -525,6 +525,11 @@ PRIVATE_HINT = "x-kde-passwordManagerHint"
 SOURCE_INFO = re.compile(r"^(chromium/x-|text/x-moz-url-priv|application/x-moz-nativehtml|text/_moz_htmlcontext|"
                          r"text/_moz_htmlinfo|application/x-qt-image$|SAVE_TARGETS$|TARGETS$|MULTIPLE$|TIMESTAMP$)")
 
+# Rich-text formats that sit next to plain text when copying from an editor or office app. When the clipboard
+# holds only text plus these, the words are put back as plain text (the formatting is lost, never the words).
+RICH_TEXT = re.compile(r"^(application/vnd\.oasis\.opendocument\.text|application/rtf$|application/x-qt-richtext$|"
+                       r"vscode-editor-data$|application/vnd\.code\.copymetadata$|application/x-openoffice-)")
+
 
 def is_text_type(t):
     return t.startswith("text/") and t not in ("text/uri-list",) or t in ("UTF8_STRING", "STRING", "TEXT")
@@ -537,7 +542,8 @@ class ClipboardUnsafe(Exception):
 def clip_save(types):
     """What is on the clipboard now, in a form that can be put back exactly: (mime or "text", bytes), None when
     it is empty, or ClipboardUnsafe when it can't be put back exactly (then no keys are sent). Allowed: text
-    (formatting comes back as plain text), a single image, or a plain file list. Anything mixed is refused."""
+    (formatting, office and editor formats included, comes back as plain text), a single image, or a plain file
+    list. Anything else mixed in is refused."""
     if types is None:
         raise ClipboardUnsafe("no answer")               # the clipboard didn't answer: don't copy over it
     if not types:
@@ -545,7 +551,7 @@ def clip_save(types):
     if PRIVATE_HINT in types and is_private(types):
         raise ClipboardUnsafe("private")                 # a password is never copied over, saved or restored
     kinds = [t for t in types if not SOURCE_INFO.match(t) and t != PRIVATE_HINT]
-    if kinds and all(is_text_type(t) for t in kinds):
+    if any(is_text_type(t) for t in kinds) and all(is_text_type(t) or RICH_TEXT.match(t) for t in kinds):
         mime, data = "text", sh_bytes("wl-paste", "--no-newline", "--type", "text")
     elif kinds and all(t.startswith("image/") for t in kinds):
         mime = "image/png" if "image/png" in kinds else kinds[0]
@@ -696,8 +702,8 @@ def fresh_selection(cfg, win):
         if sel and sel != "Nothing is copied":
             break
         sel = ""; time.sleep(0.08)
-    if not sel or is_private_copy(sel):
-        return ""
+    if len(sel) < 2 or is_private_copy(sel):
+        return ""                                        # one stray letter from a click isn't a highlight
     try:
         meta = json.loads(SELFILE.read_text())
     except (FileNotFoundError, json.JSONDecodeError):

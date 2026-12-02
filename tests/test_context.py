@@ -105,3 +105,13 @@ def test_nautilus_selected_files(ra, desk, tmp_path):
     import read_to_me
     read_to_me.sh = sh
     assert ra.context_source(ra.load_config()) == [("file", str(f))]
+
+
+def test_one_stray_letter_is_not_a_highlight(ra, desk):
+    """A click that highlights one letter reads the page, not the letter."""
+    d = desk(window=BROWSER); d.primary = b"e"
+    ra.write_json(ra.SELFILE, {"time": ra.time.time(), "address": "0x1"})
+    assert ra.context_source(ra.load_config()) == [("url", "https://example.com/story")]
+    d.primary = b"it"
+    ra.write_json(ra.SELFILE, {"time": ra.time.time() + 1, "address": "0x1"})
+    assert ra.context_source(ra.load_config()) == [("text", "it")]
