@@ -2,6 +2,8 @@
 
 Offline text-to-speech for [Omarchy](https://omarchy.org). Press **Super + R** and it reads what you're looking at — text you highlight anywhere (a terminal, a Claude Code or other AI chat reply, an editor), the article in your browser tab, or the document you selected — in a natural [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) voice, with a small floating player you can drag anywhere.
 
+*A community plugin by EmoStomper; not made by or affiliated with the Omarchy team.*
+
 Speech is made on your machine: no accounts, no cloud voices, no analytics. The only network traffic is fetching the web page you asked it to read (a link you highlighted, copied or dropped, or your browser's current tab), plus the one-time model download during install. Speech runs on the CPU only (3 threads, low priority), so it never competes with games for GPU memory.
 
 ![Read to Me reading a chapter of Alice in Wonderland, with the floating player in the top-right corner](preview.png)
@@ -45,7 +47,7 @@ Long articles and books resume where you stopped; *Restart* in the menu starts o
 
 ## Install
 
-Read to Me is an [Omarchy plugin](https://github.com/omacom/omarchy-plugin-marketplace). First the system packages it uses:
+Read to Me is a community plugin, installed with Omarchy's own plugin manager. First the system packages it uses:
 
 ```bash
 sudo pacman -S --needed mpv wl-clipboard poppler libnotify uv curl python-gobject gtk4

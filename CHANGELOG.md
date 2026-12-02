@@ -4,7 +4,7 @@ The version lives in `manifest.json`. Each release is a git tag `vX.Y.Z` on the 
 
 ## 1.0.0 (unreleased)
 
-First public release as an Omarchy plugin.
+First public release, as a community Omarchy plugin.
 
 - **Super+R** reads what you're looking at: a fresh highlight, the browser tab's article, the files selected in a file manager, or (on a second press) the clipboard.
 - Safe by design: never clears or loses your clipboard; presses keys only in browsers and file managers, only in the window it checked; refuses password-manager clipboards; text is never opened as a file; Stop works while a document loads, with size and time limits.
