@@ -128,7 +128,13 @@ def fetch(url):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept-Language": "en"})
             deadline, data = time.time() + 30, b""
-            with urllib.request.urlopen(req, timeout=20) as r:          # certificates are checked by default
+            class HttpOnly(urllib.request.HTTPRedirectHandler):
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    if not newurl.lower().startswith(("https://", "http://")):
+                        return None                      # no ftp:// or file:// redirects
+                    return super().redirect_request(req, fp, code, msg, headers, newurl)
+            opener = urllib.request.build_opener(HttpOnly)
+            with opener.open(req, timeout=20) as r:                       # certificates are checked by default
                 while len(data) < MAX_FETCH and time.time() < deadline and (part := r.read(65536)):
                     data += part
             html = data[:MAX_FETCH].decode("utf-8", "ignore")
@@ -249,8 +255,19 @@ def check_zip(p):
         raise Fail(f"{p.name} is damaged or not really a {p.suffix[1:].upper()} file.")
 
 
+DOC_PART_MAX = 8 * 1024 * 1024                           # one XML/HTML part larger than this is too much to parse
+EPUB_TOTAL_MAX = 40 * 1024 * 1024                        # all chapters of one book together
+
+
 def from_docx(p, cfg):
     check_zip(p)
+    import zipfile
+    with zipfile.ZipFile(p) as z:
+        try:
+            if z.getinfo("word/document.xml").file_size > DOC_PART_MAX:
+                raise Fail(f"{p.name} is too large to read aloud.")
+        except KeyError:
+            raise Fail(f"{p.name} is damaged or not really a DOCX file.")
     import docx
     blocks = []
     for par in docx.Document(str(p)).paragraphs:
@@ -263,7 +280,7 @@ def from_docx(p, cfg):
     return p.stem, blocks
 
 
-EPUB_ENTRY_MAX = 20 * 1024 * 1024                        # one chapter file larger than this is skipped
+EPUB_ENTRY_MAX = DOC_PART_MAX                            # one chapter file larger than this is skipped
 
 
 def from_epub(p, cfg):
@@ -285,7 +302,7 @@ def from_epub(p, cfg):
         title = next(("".join(el.itertext()).strip() for el in opf.iter() if local(el) == "title"), "") or p.stem
         items = {el.get("id"): el for el in opf.iter() if local(el) == "item"}
         names = set(z.namelist())
-        blocks = []
+        blocks, seen, budget = [], set(), EPUB_TOTAL_MAX
         for ref in (el for el in opf.iter() if local(el) == "itemref"):
             item = items.get(ref.get("idref"))
             if item is None or ref.get("linear") == "no":
@@ -294,8 +311,12 @@ def from_epub(p, cfg):
             if (item.get("media-type") not in ("application/xhtml+xml", "text/html")
                     or "nav" in (item.get("properties") or "").split()
                     or re.search(r"(^|/)(nav|toc|cover)", href, re.I) or href not in names
-                    or z.getinfo(href).file_size > EPUB_ENTRY_MAX):
+                    or href in seen or z.getinfo(href).file_size > EPUB_ENTRY_MAX):
                 continue
+            seen.add(href)                               # a chapter listed twice is read once
+            budget -= z.getinfo(href).file_size
+            if budget < 0:
+                break                                    # the rest of a huge book is left unread
             soup = BeautifulSoup(z.read(href), "html.parser")
             for t in soup(["script", "style", "nav", "table", "pre", "code", "sup"]):
                 t.decompose()
@@ -314,6 +335,8 @@ def unquote_href(href):
 
 
 def from_html_file(p, cfg):
+    if p.stat().st_size > MAX_FETCH:
+        raise Fail(f"{p.name} is too large to read aloud.")
     return from_url_html(p.read_text(errors="ignore"), cfg, p.stem)
 
 
@@ -442,7 +465,8 @@ def active_window():
 BROWSER_TAGS = {"chromium-based-browser", "firefox-based-browser"}
 FILE_MANAGERS = {"org.gnome.nautilus", "thunar", "nemo", "org.kde.dolphin", "pcmanfm", "pcmanfm-qt", "caja"}
 WEB_CONSOLES = re.compile(r"ttyd|proxmox|jupyter|cockpit|code-server|novnc|guacamole|devtools|cloud shell|"
-                          r"web terminal|webssh", re.I)
+                          r"web terminal|webssh|cloudshell|codespaces|colab|portainer|gitpod|"
+                          r"shell in a box|wetty", re.I)
 KEY_NAME = re.compile(r"[A-Za-z0-9]*")
 
 
@@ -528,7 +552,7 @@ SOURCE_INFO = re.compile(r"^(chromium/x-|text/x-moz-url-priv|application/x-moz-n
 # Rich-text formats that sit next to plain text when copying from an editor or office app. When the clipboard
 # holds only text plus these, the words are put back as plain text (the formatting is lost, never the words).
 RICH_TEXT = re.compile(r"^(application/vnd\.oasis\.opendocument\.text|application/rtf$|application/x-qt-richtext$|"
-                       r"vscode-editor-data$|application/vnd\.code\.copymetadata$|application/x-openoffice-)")
+                       r"vscode-editor-data$|application/vnd\.code\.copymetadata$|application/x-openoffice-(embed-source-xml|objectdescriptor-xml|link)\b)")
 
 
 def is_text_type(t):
@@ -577,7 +601,7 @@ def clip_restore(saved):
     args = [] if mime == "text" else ["--type", mime]
     for extra in (["--sensitive"], []):
         try:
-            if subprocess.run(["wl-copy", *extra, *args], input=data, timeout=5,
+            if subprocess.run(["wl-copy", *extra, *args], input=data, timeout=5, start_new_session=True,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
                 break
         except subprocess.TimeoutExpired:
@@ -880,7 +904,7 @@ def mpv_cmd(*command):
 def is_ours(pg):
     """The process group still belongs to a Read to Me reader (a stale pid may have been reused by anything)."""
     try:
-        return b"read_to_me" in Path(f"/proc/{pg}/cmdline").read_bytes()
+        return b"read_to_me.py" in Path(f"/proc/{pg}/cmdline").read_bytes()
     except OSError:
         return False
 
@@ -1259,9 +1283,12 @@ VOICE_MENU = [("af_heart", "Heart (US, female)"), ("af_bella", "Bella (US, femal
               ("bf_emma", "Emma (British, female)"), ("bm_george", "George (British, male)")]
 
 
+MENU_WIDTH = 440                                         # wide enough for every label without "…"
+
+
 def pick(prompt, options, selected=None):
     """Omarchy's own menu (omarchy-menu-select); returns the chosen label, or "" if dismissed."""
-    extra = ["--", "--selected", selected] if selected else []
+    extra = ["--", "--width", str(MENU_WIDTH)] + (["--selected", selected] if selected else [])
     try:
         r = subprocess.run(["omarchy-menu-select", prompt, *options, *extra], capture_output=True, text=True)
     except FileNotFoundError:
@@ -1503,6 +1530,7 @@ def main():
         title, chunks, keys = None, [], []
         for kind, value in sources:
             t, blocks, key = load_source(kind, value, cfg)
+            t = t[:200] if t else t                      # a hostile page can't break notifications with its title
             title = title or t
             chunks += build_chunks(t if len(sources) > 1 or t else None, blocks)
             keys.append(key)

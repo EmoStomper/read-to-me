@@ -9,6 +9,8 @@ menu to continue where you stopped).
   read-to-me-gui --auto   opened by read-to-me: closes itself a few seconds after reading ends
 """
 import json, os, random, socket, subprocess, sys, time, tomllib
+
+os.umask(0o077)                                          # anything the player writes is yours only
 from pathlib import Path
 
 import gi

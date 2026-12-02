@@ -71,3 +71,55 @@ def test_doctor_knows_our_keys(ra):
         assert ra.is_our_bind({"description": d, "arg": "1"})
     for d in ("Read aloud (selection / page / file)", "Stop reading aloud", "Read Aloud menu", "Reader mode"):
         assert not ra.is_our_bind({"description": d, "arg": "1"})
+
+
+# ---------------------------------------------------------------- final security review S2-S6
+
+def _zip(path, files):
+    import zipfile
+    with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+    return path
+
+
+def test_docx_with_a_huge_body_is_refused_before_parsing(ra, tmp_path, monkeypatch):
+    monkeypatch.setattr(ra, "DOC_PART_MAX", 1000)
+    p = _zip(tmp_path / "big.docx", {"[Content_Types].xml": "<x/>", "word/document.xml": "<w>" + "a" * 5000 + "</w>"})
+    import pytest
+    with pytest.raises(ra.Fail, match="too large"):
+        ra.from_docx(p, ra.load_config())
+
+
+def test_epub_chapter_listed_many_times_is_read_once(ra, tmp_path):
+    import pytest
+    pytest.importorskip("bs4")                            # run with: --with beautifulsoup4
+    spine = "".join('<itemref idref="c"/>' for _ in range(50))
+    opf = ('<package xmlns="http://www.idpf.org/2007/opf"><metadata><title xmlns="http://purl.org/dc/elements/1.1/">B</title>'
+           '</metadata><manifest><item id="c" href="c.xhtml" media-type="application/xhtml+xml"/></manifest>'
+           f'<spine>{spine}</spine></package>')
+    p = _zip(tmp_path / "b.epub", {
+        "META-INF/container.xml": '<container><rootfiles><rootfile full-path="o.opf"/></rootfiles></container>',
+        "o.opf": opf, "c.xhtml": "<html><body><p>Only once.</p></body></html>"})
+    title, blocks = ra.from_epub(p, ra.load_config())
+    assert blocks == [("para", "Only once.")]
+
+
+def test_big_html_file_refused(ra, tmp_path, monkeypatch):
+    monkeypatch.setattr(ra, "MAX_FETCH", 100)
+    p = tmp_path / "x.html"; p.write_text("<p>" + "a" * 500 + "</p>")
+    import pytest
+    with pytest.raises(ra.Fail, match="too large"):
+        ra.from_html_file(p, ra.load_config())
+
+
+def test_only_text_companion_openoffice_formats_count_as_rich_text(ra):
+    assert ra.RICH_TEXT.match('application/x-openoffice-embed-source-xml;windows_formatname="Star Embed Source (XML)"')
+    assert not ra.RICH_TEXT.match('application/x-openoffice-drawing;windows_formatname="Drawing Format"')
+    assert not ra.RICH_TEXT.match("application/x-openoffice-gdimetafile;windows_formatname=\"GDIMetaFile\"")
+
+
+def test_web_terminals_get_no_keys(ra):
+    for t in ("AWS CloudShell - Chromium", "GitHub Codespaces", "Untitled.ipynb - Colab", "Portainer"):
+        assert ra.WEB_CONSOLES.search(t)
+    assert not ra.WEB_CONSOLES.search("Windows Terminal - Wikipedia")

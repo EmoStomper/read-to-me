@@ -8,7 +8,7 @@ SRC = Path(__file__).resolve().parent.parent / "src"
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    for var in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "READ_TO_ME_HOME"):
+    for var in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "XDG_RUNTIME_DIR", "READ_TO_ME_HOME"):
         monkeypatch.delenv(var, raising=False)                # a fake HOME alone isolates nothing (review N1)
     monkeypatch.syspath_prepend(str(SRC))
     sys.modules.pop("read_to_me_setup", None)

@@ -57,3 +57,15 @@ def test_stop_closes_the_auto_player(ra, monkeypatch):
     assert ns["stop_pressed"](player)
     player.opened = time.time() + 1                       # a player opened after that Stop stays
     assert not ns["stop_pressed"](player)
+
+
+def test_menu_is_wide_enough_for_its_labels(ra, monkeypatch):
+    seen = {}
+    def run(cmd, **kw):
+        seen["cmd"] = cmd
+        return type("R", (), {"returncode": 1, "stdout": ""})()
+    monkeypatch.setattr(ra.subprocess, "run", run)
+    ra.pick("Voice", ["A", "B"], "A")
+    cmd = seen["cmd"]
+    assert cmd[:4] == ["omarchy-menu-select", "Voice", "A", "B"]
+    assert cmd[4:] == ["--", "--width", str(ra.MENU_WIDTH), "--selected", "A"]

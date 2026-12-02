@@ -116,7 +116,7 @@ def engine():
             print("    uv will download Python 3.12 (about 30 MB) for Read to Me's own environment. "
                   "Your system Python is not changed.")
         subprocess.run(["uv", "venv", "-q", "--python", "3.12", str(venv)], check=True)
-    subprocess.run(["uv", "pip", "install", "-q", "--require-hashes", "-r", str(PLUGIN / "requirements.lock")],
+    subprocess.run(["uv", "pip", "install", "-q", "--require-hashes", "--only-binary", ":all:", "-r", str(PLUGIN / "requirements.lock")],
                    check=True, env={**os.environ, "VIRTUAL_ENV": str(venv)})
     # lets the plugin's service notice when an update changes the packages and setup should run again
     (APP / "installed-lock.sha256").write_text(sha256(PLUGIN / "requirements.lock") + "\n")
@@ -570,6 +570,12 @@ def remove_keys():
 # ---------------------------------------------------------------- uninstall
 
 def uninstall():
+    cli = PLUGIN / "bin" / "read-to-me"
+    if (APP / "venv").exists():                          # stop a reading in progress before its files go
+        run(str(cli), "--stop")
+    runtime = os.environ.get("XDG_RUNTIME_DIR")          # the last text read (memory only, but clear it now)
+    if runtime and (Path(runtime) / "read-to-me").is_dir() and not (Path(runtime) / "read-to-me").is_symlink():
+        shutil.rmtree(Path(runtime) / "read-to-me", ignore_errors=True)
     remove_keys()
     for name in LAUNCHERS:
         link = BIN / name

@@ -200,3 +200,13 @@ def test_app_data_without_text_is_still_refused(ra, desk):
     with pytest.raises(ra.ClipboardUnsafe):
         ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)])
     assert d.keys == []
+
+
+def test_restored_clipboard_survives_stop(ra, monkeypatch):
+    """Security review S1: Stop signals the reader's process group; wl-copy must not be in it."""
+    seen = {}
+    def run(cmd, **kw):
+        seen.update(kw); return type("R", (), {"returncode": 0})()
+    monkeypatch.setattr(ra.subprocess, "run", run)
+    ra.clip_restore(("text", b"banana test 123"))
+    assert seen.get("start_new_session") is True
