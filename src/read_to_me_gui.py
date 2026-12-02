@@ -2,7 +2,8 @@
 """Read to Me player: a small floating window that shows the sentence being spoken, progress and
 controls. Styled from the current Omarchy theme (colors.toml) and follows theme changes live.
 Click or drag the progress line to jump anywhere (also after Stop). Drop a file or link on it, or paste
-with Ctrl+V. Move it with Super + drag. Closing it doesn't stop reading.
+with Ctrl+V. Move it with Super + drag. Closing it doesn't stop reading; Stop closes it (open it again from the
+menu to continue where you stopped).
 
   read-to-me-gui          open (stays open)
   read-to-me-gui --auto   opened by read-to-me: closes itself a few seconds after reading ends
@@ -149,6 +150,7 @@ class Player(Gtk.ApplicationWindow):
     def __init__(self, app, auto):
         super().__init__(application=app, title="Read to Me")
         self.auto, self.idle_ticks, self.state = auto, 0, None
+        self.opened = time.time()
         self.idx, self.total, self.drag_x, self.hold_until, self.hold_idx = 0, 1, None, 0, 0
         self.load_paused, self.pulse = False, 0
         self.chunks, self.chunks_mtime, self.theme_mtime = [], 0, 0
@@ -391,6 +393,13 @@ class Player(Gtk.ApplicationWindow):
             self.title.set_label(title or "Reading")
         self.show(idx, meta="LOADING · PAUSED" if paused else "LOADING · {pct}%")
 
+    def stop_pressed(self):
+        """Stop was pressed after this player opened."""
+        try:
+            return json.loads((RUN / "stopped.json").read_text())["time"] > self.opened
+        except (OSError, ValueError, KeyError, TypeError):
+            return False
+
     def stopped_session(self):
         """Something stopped part-way recently: (title, chunk) so the player can offer to continue."""
         try:
@@ -470,6 +479,9 @@ class Player(Gtk.ApplicationWindow):
                               bool(pend.get("paused")) if pend else self.load_paused)
             return True
         if not playing():
+            if self.auto and self.stop_pressed():        # Stop from the keys, the menu or this player: one press
+                self.close()
+                return False
             stopped = self.stopped_session()
             if stopped and self.chunks:
                 title, self.idx = stopped

@@ -39,3 +39,21 @@ def test_rgba_accepts_short_and_odd_colours(ra, monkeypatch):
     assert ns["rgba"]("#fff", 0.5) == "rgba(255,255,255,0.5)"
     assert ns["rgba"]("#11223344", 1) == "rgba(17,34,51,1)"
     assert ns["rgba"]("rgb(1,2,3)", 1) == "rgba(128,128,128,1)"
+
+
+def test_stop_closes_the_auto_player(ra, monkeypatch):
+    """One Stop (keys, menu or the player's button) is enough: the player that opened by itself closes."""
+    import json, sys, textwrap, time
+    from pathlib import Path
+    monkeypatch.setattr(ra, "stop_all", lambda: None)
+    monkeypatch.setattr(sys, "argv", ["read-to-me", "--stop"])
+    opened = time.time() - 1
+    ra.main()
+    src = (Path(__file__).resolve().parent.parent / "src" / "read_to_me_gui.py").read_text()
+    body = src[src.index("    def stop_pressed"):src.index("    def stopped_session")]
+    ns = {"json": json, "RUN": ra.RUN}
+    exec(textwrap.dedent(body), ns)
+    player = type("P", (), {"opened": opened})()
+    assert ns["stop_pressed"](player)
+    player.opened = time.time() + 1                       # a player opened after that Stop stays
+    assert not ns["stop_pressed"](player)

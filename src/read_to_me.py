@@ -39,6 +39,7 @@ POSITIONS = STATE / "positions.json"
 PENDING = RUN / "pending.json"                           # a jump that is still loading: {"gen", "idx", "paused"}
 READERS = RUN / "readers"                                # one file per live reader's process group
 GEN = RUN / "gen"                                        # bumped by every jump/stop; stale loaders give up
+STOPPED = RUN / "stopped.json"                           # when Stop was last pressed: the auto-opened player closes
 REPLAY = RUN / "replay.json"                             # last text read, so the player can seek/resume after Stop
 BIN = Path(__file__).resolve().parent.parent / "bin"     # our launchers, next to src/ in the plugin folder
 RATE = 24000
@@ -1433,7 +1434,7 @@ def main():
     if a.player:
         open_player(); return
     if a.stop:
-        stop_all(); return
+        stop_all(); write_json(STOPPED, {"time": time.time()}); return
     if a.pause:
         toggle_pause(); return
     if a.faster or a.slower:
