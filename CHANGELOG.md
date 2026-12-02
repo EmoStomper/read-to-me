@@ -2,7 +2,7 @@
 
 The version lives in `manifest.json`. Each release is a git tag `vX.Y.Z` on the commit the marketplace verified.
 
-## 1.0.0 (unreleased)
+## 1.0.0 (2026-12-01)
 
 First public release, as a community Omarchy plugin.
 
