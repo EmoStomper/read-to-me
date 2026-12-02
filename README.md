@@ -11,7 +11,7 @@ Speech is made on your machine: no accounts, no cloud voices, no analytics. The 
 | You do | It reads |
 |---|---|
 | Highlight text anywhere (a terminal, an AI chat reply, an editor, a PDF viewer), press **Super + R** | Just that text, once (stale highlights from other windows are ignored; middle-click paste still works) |
-| **Super + R** in a browser (Chromium, Chrome, Brave, Edge, Vivaldi, Firefox, Zen, LibreWolf) | The current tab's article: title, author and body only — no menus, ads, comments or reference lists |
+| **Super + R** in a browser (Chromium, Chrome, Brave, Edge, Vivaldi, Firefox, Zen, LibreWolf) | The current tab's article: title, author and body only — no menus, ads, comments or reference lists. Tested most in Brave; the others use the same keys, and if one misbehaves please [open an issue](https://github.com/EmoStomper/read-to-me/issues/new?template=bug.yml) |
 | **Super + R** in a file manager (Nautilus, Thunar, Nemo, Dolphin, PCManFM, Caja) | The selected file(s) |
 | **Super + R** anywhere else, nothing highlighted | Tells you what's on the clipboard (a link, files, or how many words, never the content) and reads it if you press **Super + R** again within 5 seconds |
 | Right-click a file → **Open With → Read to Me** | PDF, EPUB, DOCX, Markdown, HTML, plain text |
@@ -112,7 +112,7 @@ Troubleshooting: runs started from a hotkey log to `$XDG_RUNTIME_DIR/read-to-me/
 
 ## Help and bugs
 
-Run `read-to-me --doctor` first: it checks the install and says what to fix. For bugs, open an issue with its output. Security problems: please report privately, see [SECURITY.md](SECURITY.md).
+Run `read-to-me --doctor` first: it checks the install and says what to fix. Then [open an issue](https://github.com/EmoStomper/read-to-me/issues/new/choose) with its output: the bug form asks what you pressed, where, and in which browser or app. Ideas are welcome there too. Read to Me is tested most in Brave; if it doesn't work as described in Firefox, Zen, Chromium or another browser, please say so in an issue. Security problems: please report privately, see [SECURITY.md](SECURITY.md).
 
 ## Support
 

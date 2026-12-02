@@ -12,6 +12,11 @@ body:
       description: Which window was focused, what was highlighted or copied (describe it, don't paste private text), and which key you pressed.
     validations:
       required: true
+  - type: input
+    id: app
+    attributes:
+      label: Browser or app (optional)
+      description: "Where you pressed Super+R, e.g. Firefox 140, Zen, Chromium, Nautilus, Thunar, a terminal. Read to Me is tested most in Brave, so reports from other browsers are especially welcome."
   - type: textarea
     id: doctor
     attributes:
