@@ -1,16 +1,16 @@
 # Read to Me
 
-Offline text-to-speech for [Omarchy](https://omarchy.org). Press **Super + R** and it reads what you're looking at — the article in your browser tab, the document you selected, or the text you highlighted — in a natural [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) voice, with a small floating player you can drag anywhere.
+Offline text-to-speech for [Omarchy](https://omarchy.org). Press **Super + R** and it reads what you're looking at — text you highlight anywhere (a terminal, a Claude Code or other AI chat reply, an editor), the article in your browser tab, or the document you selected — in a natural [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) voice, with a small floating player you can drag anywhere.
 
 Speech is made on your machine: no accounts, no cloud voices, no analytics. The only network traffic is fetching the web page you asked it to read (a link you highlighted, copied or dropped, or your browser's current tab), plus the one-time model download during install. Speech runs on the CPU only (3 threads, low priority), so it never competes with games for GPU memory.
 
-> Status: beta, preparing for an Omarchy plugin release.
+![Read to Me reading a chapter of Alice in Wonderland, with the floating player in the top-right corner](preview.png)
 
 ## What it reads
 
 | You do | It reads |
 |---|---|
-| Highlight text anywhere, press **Super + R** | Just that text, once (stale highlights from other windows are ignored; middle-click paste still works) |
+| Highlight text anywhere (a terminal, an AI chat reply, an editor, a PDF viewer), press **Super + R** | Just that text, once (stale highlights from other windows are ignored; middle-click paste still works) |
 | **Super + R** in a browser (Chromium, Chrome, Brave, Edge, Vivaldi, Firefox, Zen, LibreWolf) | The current tab's article: title, author and body only — no menus, ads, comments or reference lists |
 | **Super + R** in a file manager (Nautilus, Thunar, Nemo, Dolphin, PCManFM, Caja) | The selected file(s) |
 | **Super + R** anywhere else, nothing highlighted | Tells you what's on the clipboard (a link, files, or how many words, never the content) and reads it if you press **Super + R** again within 5 seconds |
@@ -35,9 +35,13 @@ PDFs are read in column order with running headers, footers and page numbers rem
 
 Long articles and books resume where you stopped; *Restart* in the menu starts over.
 
+| The Super + Alt + R menu | Choosing a voice |
+|---|---|
+| ![The Read to Me menu: read, clipboard, pause, stop, back and forward a sentence, faster, slower, restart, what's playing, show player, voice](docs/screenshots/menu.png) | ![The voice picker with six voices: Heart, Bella, Michael, Fenrir, Emma and George](docs/screenshots/voice.png) |
+
 **What is kept on your machine.** Resume positions (`~/.local/state/read-to-me/positions.json`) store a hash of the source, the sentence number and a time: no titles, paths or links. Entries older than 90 days are dropped, and at most 200 are kept. The text being read sits in `$XDG_RUNTIME_DIR/read-to-me` (memory only, cleared at logout; Read to Me also removes it once it's older than 2 hours, the next time it runs). Files are readable by you only. Your media controls (MPRIS) show the title of what's being read, like any music player.
 
-**Player window** (opens automatically while reading, closes itself when done): the current sentence, progress, time left and speed, plus back / pause / forward / slower / faster, a volume slider (remembered) and stop. It floats, stays on top, doesn't steal focus, follows your Omarchy theme live, and moves with **Super + drag**. When focused: Space pauses, ← → skip sentences, + − change speed, ↑ ↓ volume, M mutes, Esc closes (reading continues).
+**Player window** (opens automatically while reading, closes itself when done or when you press Stop; *Show player* in the menu brings it back to continue where you stopped): the current sentence, progress, time left and speed, plus back / pause / forward / slower / faster, a volume slider (remembered) and stop. It floats, stays on top, doesn't steal focus, follows your Omarchy theme live, and moves with **Super + drag**. When focused: Space pauses, ← → skip sentences, + − change speed, ↑ ↓ volume, M mutes, Esc closes (reading continues).
 
 ## Install
 

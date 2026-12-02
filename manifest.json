@@ -6,8 +6,10 @@
   "author": "EmoStomper",
   "license": "MIT",
   "homepage": "https://github.com/EmoStomper/read-to-me",
-  "description": "Offline text-to-speech with a natural Kokoro voice. Super+R reads what you're looking at: highlighted text, the article in your browser tab, or the file selected in Nautilus. CPU only, nothing sent to the cloud. After enabling, run read-to-me-setup once.",
-  "kinds": ["service"],
+  "description": "Offline text-to-speech with a natural Kokoro voice. Super+R reads what you're looking at: text you highlight anywhere (terminals, AI chat replies, editors), the article in your browser tab without ads or menus, or the file selected in your file manager. CPU only, nothing sent to the cloud. After enabling, run read-to-me-setup once.",
+  "kinds": [
+    "service"
+  ],
   "keepLoaded": true,
   "entryPoints": {
     "service": "Service.qml"
