@@ -1,11 +1,11 @@
-"""read-aloud-setup: finish installing the Read Aloud plugin, or remove it. Standard library only.
+"""read-to-me-setup: finish installing the Read to Me plugin, or remove it. Standard library only.
 
-  read-aloud-setup               check, install the speech engine and voice, add launchers and "Open With",
+  read-to-me-setup               check, install the speech engine and voice, add launchers and "Open With",
                                  then offer to add the Super+R keys (one line in ~/.config/hypr/bindings.lua)
-  read-aloud-setup --keys        only (re)offer the keys        --no-keys   skip the keys question
-  read-aloud-setup --uninstall   remove the keys line, launchers and menu entry; asks before deleting the
+  read-to-me-setup --keys        only (re)offer the keys        --no-keys   skip the keys question
+  read-to-me-setup --uninstall   remove the keys line, launchers and menu entry; asks before deleting the
                                  speech engine (~1 GB), your settings and saved positions
-  read-aloud-setup --yes         take the default answer to every question (for scripts)
+  read-to-me-setup --yes         take the default answer to every question (for scripts)
 
 Every check runs before anything is changed. Each config file is backed up before it is edited, and the keys
 line is rolled back automatically if Hyprland reports an error. Safe to run again at any time.
@@ -15,21 +15,24 @@ from pathlib import Path
 
 PLUGIN = Path(__file__).resolve().parent.parent
 HOME = Path.home()
-APP = Path((os.environ.get("READ_ALOUD_HOME") or HOME / ".local/share/read-aloud"))
+APP = Path((os.environ.get("READ_TO_ME_HOME") or HOME / ".local/share/read-to-me"))
 BIN = HOME / ".local/bin"
 CONFIG_DIR = Path((os.environ.get("XDG_CONFIG_HOME") or HOME / ".config"))
-CFG = CONFIG_DIR / "read-aloud"
-STATE = Path((os.environ.get("XDG_STATE_HOME") or HOME / ".local/state")) / "read-aloud"
+CFG = CONFIG_DIR / "read-to-me"
+STATE = Path((os.environ.get("XDG_STATE_HOME") or HOME / ".local/state")) / "read-to-me"
 APPS = HOME / ".local/share/applications"
-DESKTOP = APPS / "read-aloud.desktop"
+OLD_APP = Path((os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")) / "read-aloud"   # before the rename
+OLD_CFG = CONFIG_DIR / "read-aloud"
+OLD_STATE = STATE.with_name("read-aloud")
+DESKTOP = APPS / "read-to-me.desktop"
 HYPR = CONFIG_DIR / "hypr"
 BINDINGS = HYPR / "bindings.lua"
 MENU_EXT = CONFIG_DIR / "omarchy/extensions/omarchy-menu.jsonc"
 MODELS_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1"
 MODELS = {"kokoro-v1.0.onnx": "beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a",
           "voices-v1.0.bin": "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"}
-LAUNCHERS = ("read-aloud", "read-aloud-gui", "read-aloud-setup")
-MARK = "-- Read Aloud keys (managed by read-aloud-setup)"
+LAUNCHERS = ("read-to-me", "read-to-me-gui", "read-to-me-setup")
+MARK = "-- Read to Me keys (managed by read-to-me-setup)"
 KEYS = ("SUPER + R", "SUPER + SHIFT + R", "SUPER + ALT + R")
 STAMP = time.strftime("%Y%m%d-%H%M%S")
 YES = "--yes" in sys.argv
@@ -51,10 +54,10 @@ def ask(question, default=True):
 
 def backup(path):
     """Copy a file before editing it; returns the backup's path. Never overwrites an earlier backup."""
-    dest, n = path.with_name(f"{path.name}.bak.read-aloud-{STAMP}"), 1
+    dest, n = path.with_name(f"{path.name}.bak.read-to-me-{STAMP}"), 1
     while dest.exists():
         n += 1
-        dest = path.with_name(f"{path.name}.bak.read-aloud-{STAMP}-{n}")
+        dest = path.with_name(f"{path.name}.bak.read-to-me-{STAMP}-{n}")
     shutil.copy2(path, dest)
     return dest
 
@@ -63,7 +66,7 @@ def write(path, text):
     """Replace a file's contents atomically. A symlink (dotfiles managers) stays a symlink and its target is
     written; the file's permissions are kept."""
     target = path.resolve()
-    tmp = target.with_name(f".{target.name}.read-aloud.tmp")
+    tmp = target.with_name(f".{target.name}.read-to-me.tmp")
     tmp.write_text(text)
     if target.exists():
         shutil.copymode(target, tmp)
@@ -92,14 +95,14 @@ def preflight():
         print("On Omarchy/Arch: sudo pacman -S --needed mpv wl-clipboard poppler libnotify uv curl python-gobject gtk4")
         sys.exit(1)
     if not (PLUGIN / "manifest.json").exists():
-        sys.exit(f"This doesn't look like the Read Aloud plugin folder: {PLUGIN}")
+        sys.exit(f"This doesn't look like the Read to Me plugin folder: {PLUGIN}")
     m = re.search(r"(\d+)\.(\d+)", run("wl-copy", "--version").stdout)
     if not m or (int(m[1]), int(m[2])) < (2, 3):
-        print("    Note: wl-clipboard is older than 2.3, so clipboards Read Aloud puts back may show up twice in "
+        print("    Note: wl-clipboard is older than 2.3, so clipboards Read to Me puts back may show up twice in "
               "clipboard history. Update it with: sudo pacman -Syu wl-clipboard")
     free = shutil.disk_usage(APP.parent if APP.parent.exists() else HOME).free
     if not (APP / "venv").exists() and free < 2 * 1024 ** 3:
-        sys.exit("Read Aloud needs about 1.2 GB free (speech engine and voice); less than 2 GB is free.")
+        sys.exit("Read to Me needs about 1.2 GB free (speech engine and voice); less than 2 GB is free.")
 
 
 # ---------------------------------------------------------------- speech engine, voice, launchers
@@ -110,7 +113,7 @@ def engine():
     venv = APP / "venv"
     if not (venv / "bin/python").exists():
         if run("uv", "python", "find", "3.12").returncode:
-            print("    uv will download Python 3.12 (about 30 MB) for Read Aloud's own environment. "
+            print("    uv will download Python 3.12 (about 30 MB) for Read to Me's own environment. "
                   "Your system Python is not changed.")
         subprocess.run(["uv", "venv", "-q", "--python", "3.12", str(venv)], check=True)
     subprocess.run(["uv", "pip", "install", "-q", "--require-hashes", "-r", str(PLUGIN / "requirements.lock")],
@@ -134,6 +137,12 @@ def models():
         dest = APP / "models" / name
         if dest.exists() and sha256(dest) == digest:
             continue
+        old = OLD_APP / "models" / name                  # the older Read Aloud install already has it
+        if old.is_file() and not old.is_symlink() and sha256(old) == digest:
+            subprocess.run(["cp", "--reflink=auto", str(old), str(dest)], check=True)
+            if sha256(dest) == digest:
+                print(f"    {name}: copied from the older Read Aloud install")
+                continue
         part = dest.with_suffix(dest.suffix + ".part")
         subprocess.run(["curl", "-fL", "--proto", "=https", "--proto-redir", "=https", "--progress-bar", "-o", str(part), f"{MODELS_URL}/{name}"],
                        check=True)
@@ -144,10 +153,10 @@ def models():
 
 
 def ours(link):
-    """A launcher we may replace: missing, or a symlink to some copy of Read Aloud (old install or this plugin)."""
+    """A launcher we may replace: missing, or a symlink to some copy of Read to Me (or the older Read Aloud install)."""
     if not link.exists() and not link.is_symlink():
         return True
-    return link.is_symlink() and bool(re.search(r"read[-_]aloud", os.readlink(link)))
+    return link.is_symlink() and bool(re.search(r"read[-_](aloud|to[-_]me)", os.readlink(link)))
 
 
 def launchers():
@@ -156,7 +165,7 @@ def launchers():
     for name in LAUNCHERS:
         link, target = BIN / name, PLUGIN / "bin" / name
         if not ours(link):
-            print(f"    {link} exists and isn't Read Aloud's; left alone. Run {target} directly instead.")
+            print(f"    {link} exists and isn't Read to Me's; left alone. Run {target} directly instead.")
             continue
         if link.is_symlink() and Path(os.readlink(link)) == target:
             continue
@@ -164,33 +173,39 @@ def launchers():
         tmp.unlink(missing_ok=True)
         tmp.symlink_to(target)
         os.replace(tmp, link)
-    for old in ("read_aloud.py", "read_aloud_gui.py"):            # the pre-plugin install linked code here
-        if (APP / old).is_symlink():
-            (APP / old).unlink()
     if str(BIN) not in os.environ.get("PATH", "").split(":"):
         print(f"    Note: {BIN} isn't on your PATH; the keys still work because they use the full path.")
 
 
 def settings():
     CFG.mkdir(parents=True, exist_ok=True)
+    old = OLD_CFG / "config.toml"
     if not (CFG / "config.toml").exists():
-        shutil.copy(PLUGIN / "config.example.toml", CFG / "config.toml")
+        if old.is_file():                                # keep the voice and speed chosen in the older install
+            shutil.copy(old, CFG / "config.toml")
+            print(f"    Settings copied from {old}")
+        else:
+            shutil.copy(PLUGIN / "config.example.toml", CFG / "config.toml")
+    if OLD_STATE.is_dir() and not STATE.exists():        # saved positions in long articles and books
+        shutil.copytree(OLD_STATE, STATE, symlinks=True)
+        STATE.chmod(0o700)
+        print(f"    Saved positions copied from {OLD_STATE}")
 
 
 MIME_RECORD = STATE / "setup-mime-defaults.json"           # default apps setup pinned, so uninstall can undo it
 
 
 def open_with():
-    """'Open With → Read Aloud' for documents. It never replaces the app that opens a type on double-click."""
-    say("\"Open With → Read Aloud\" for PDF, EPUB, DOCX, Markdown, HTML and text files")
+    """'Open With → Read to Me' for documents. It never replaces the app that opens a type on double-click."""
+    say("\"Open With → Read to Me\" for PDF, EPUB, DOCX, Markdown, HTML and text files")
     APPS.mkdir(parents=True, exist_ok=True)
-    text = (PLUGIN / "integrations/desktop/read-aloud.desktop.in").read_text().replace("@BIN@", str(BIN))
+    text = (PLUGIN / "integrations/desktop/read-to-me.desktop.in").read_text().replace("@BIN@", str(BIN))
     mimes = re.search(r"^MimeType=(.*)$", text, re.M).group(1).strip(";").split(";")
     before = {m: run("xdg-mime", "query", "default", m).stdout.strip() for m in mimes}
     write(DESKTOP, text)
     run("update-desktop-database", "-q", str(APPS))
-    taken = {m: before[m] for m in mimes if before[m] and before[m] != "read-aloud.desktop"
-             and run("xdg-mime", "query", "default", m).stdout.strip() == "read-aloud.desktop"}
+    taken = {m: before[m] for m in mimes if before[m] and before[m] != "read-to-me.desktop"
+             and run("xdg-mime", "query", "default", m).stdout.strip() == "read-to-me.desktop"}
     if not taken:
         return
     print("    Adding the menu entry changed which app opens these files on double-click:")
@@ -365,7 +380,7 @@ def migrate():
 # ---------------------------------------------------------------- keys: one managed line in bindings.lua
 
 def managed_line():
-    path = str(PLUGIN / "hypr/read-aloud.lua").replace("\\", "\\\\").replace('"', '\\"')
+    path = str(PLUGIN / "hypr/read-to-me.lua").replace("\\", "\\\\").replace('"', '\\"')
     return f'pcall(dofile, "{path}") {MARK}'
 
 
@@ -374,14 +389,14 @@ def keys_present():
 
 
 def key_conflicts():
-    """Super+R, Super+Shift+R or Super+Alt+R already bound to something that isn't Read Aloud."""
+    """Super+R, Super+Shift+R or Super+Alt+R already bound to something that isn't Read to Me."""
     binds = read_binds()
     if binds is None:
         return None                                      # can't check: don't add keys on top of unknown ones
     mods = {64: "SUPER + R", 65: "SUPER + SHIFT + R", 72: "SUPER + ALT + R"}
     return [f"{mods[b['modmask']]} → {b.get('description') or b.get('arg')}" for b in binds
             if b.get("key", "").upper() == "R" and b.get("modmask") in mods
-            and not re.search(r"read(ing)? aloud|read-?aloud", f"{b.get('description', '')} {b.get('arg', '')}", re.I)]
+            and not re.search(r"read(ing)? aloud|read-?aloud|read(ing)? to me|read-to-me", f"{b.get('description', '')} {b.get('arg', '')}", re.I)]
 
 
 def read_binds():
@@ -392,15 +407,16 @@ def read_binds():
         return None
 
 
-NEW_KEYS = {64: "Read aloud (highlight / page / file)", 65: "Stop reading aloud", 72: "Read Aloud menu"}
+NEW_KEYS = {64: "Read to me (highlight / page / file)", 65: "Stop reading to me", 72: "Read to Me menu"}
 
 
-def any_read_aloud_binds():
+def any_old_binds():
+    """Keys from the older Read Aloud install are still loaded."""
     return any(re.search(r"read(ing)? aloud", b.get("description", ""), re.I) for b in read_binds() or [])
 
 
 def our_keys_bound():
-    """The keys from hypr/read-aloud.lua are loaded (Super+R's description differs from the old install's)."""
+    """The keys from hypr/read-to-me.lua are loaded (Super+R's description differs from the old install's)."""
     binds = {(b.get("modmask"), b.get("description")) for b in read_binds() or [] if b.get("key", "").upper() == "R"}
     return all((mask, desc) in binds for mask, desc in NEW_KEYS.items())
 
@@ -416,23 +432,23 @@ def add_keys():
     conflicts = key_conflicts()
     if conflicts is None:
         print("Couldn't read Hyprland's current keys (is Hyprland running?), so the keys weren't added. "
-              "Run read-aloud-setup --keys later.")
+              "Run read-to-me-setup --keys later.")
         return
     for _ in range(10):                                  # just migrated: give Hyprland a moment to drop old keys
-        if not any_read_aloud_binds():
+        if not any_old_binds():
             break
         time.sleep(0.3)
     else:
-        print("Read Aloud's keys from the older install are still loaded. Remove those lines first (run "
-              "read-aloud-setup --keys and say yes to removing them), so Super+R doesn't run twice.")
+        print("The older Read Aloud install's keys are still loaded. Remove those lines first (run "
+              "read-to-me-setup --keys and say yes to removing them), so Super+R doesn't run twice.")
         return
     if conflicts:
-        print("These keys are already used, so Read Aloud won't add its own:")
+        print("These keys are already used, so Read to Me won't add its own:")
         print("\n".join(f"    {c}" for c in conflicts))
-        print(f"Free them, then run read-aloud-setup --keys. Or bind other keys to the commands in "
-              f"{PLUGIN / 'hypr/read-aloud.lua'}.")
+        print(f"Free them, then run read-to-me-setup --keys. Or bind other keys to the commands in "
+              f"{PLUGIN / 'hypr/read-to-me.lua'}.")
         return
-    print("\nRead Aloud uses Super+R (read / pause), Super+Shift+R (stop) and Super+Alt+R (menu).")
+    print("\nRead to Me uses Super+R (read / pause), Super+Shift+R (stop) and Super+Alt+R (menu).")
     print(f"To add them, setup puts one line at the end of {BINDINGS}:\n    {managed_line()}")
     if not BINDINGS.exists() or not ask("Add it?"):
         print("    Skipped. To add the keys yourself, put that line in your bindings.lua.")
@@ -493,10 +509,10 @@ def uninstall():
             APP.rmdir()                                  # only if now empty
         except OSError:
             pass
-    if (CFG.exists() or STATE.exists()) and ask("Delete your Read Aloud settings and saved positions?", default=False):
+    if (CFG.exists() or STATE.exists()) and ask("Delete your Read to Me settings and saved positions?", default=False):
         shutil.rmtree(CFG, ignore_errors=True)
         shutil.rmtree(STATE, ignore_errors=True)
-    print("To remove the plugin itself: omarchy plugin remove io.github.emostomper.read-aloud")
+    print("To remove the plugin itself: omarchy plugin remove io.github.emostomper.read-to-me")
 
 
 def config_outside_home():
@@ -532,7 +548,7 @@ def main():
     migrate()
     if "--no-keys" not in args:
         add_keys()
-    print("\nDone. Highlight some text and press Super+R, or try: read-aloud https://en.wikipedia.org/wiki/Speech_synthesis")
+    print("\nDone. Highlight some text and press Super+R, or try: read-to-me https://en.wikipedia.org/wiki/Speech_synthesis")
 
 
 if __name__ == "__main__":

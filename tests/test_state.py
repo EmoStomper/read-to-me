@@ -32,8 +32,8 @@ def test_runtime_dir_is_private(ra):
 def test_rgba_accepts_short_and_odd_colours(ra, monkeypatch):
     import importlib, sys
     from pathlib import Path
-    sys.modules.pop("read_aloud_gui", None)
-    src = (Path(__file__).resolve().parent.parent / "src" / "read_aloud_gui.py").read_text()
+    sys.modules.pop("read_to_me_gui", None)
+    src = (Path(__file__).resolve().parent.parent / "src" / "read_to_me_gui.py").read_text()
     ns = {}
     exec(src[src.index("def rgba"):src.index("def css_for")], ns)
     assert ns["rgba"]("#fff", 0.5) == "rgba(255,255,255,0.5)"

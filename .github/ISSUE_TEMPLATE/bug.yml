@@ -15,7 +15,7 @@ body:
   - type: textarea
     id: doctor
     attributes:
-      label: Output of `read-aloud --doctor`
+      label: Output of `read-to-me --doctor`
       description: Run it in a terminal and paste the result. It contains no text you've read and no user name.
       render: text
     validations:
@@ -24,5 +24,5 @@ body:
     id: log
     attributes:
       label: Error from the log (optional)
-      description: "The last lines of $XDG_RUNTIME_DIR/read-aloud/last.log. Check it doesn't contain private text before pasting."
+      description: "The last lines of $XDG_RUNTIME_DIR/read-to-me/last.log. Check it doesn't contain private text before pasting."
       render: text

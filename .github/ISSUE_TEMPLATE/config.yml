@@ -1,5 +1,5 @@
 blank_issues_enabled: false
 contact_links:
   - name: Report a security problem privately
-    url: https://github.com/EmoStomper/read-aloud/security/advisories/new
+    url: https://github.com/EmoStomper/read-to-me/security/advisories/new
     about: Clipboard leaks, secrets read aloud, files or config damaged.

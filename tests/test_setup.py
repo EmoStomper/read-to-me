@@ -8,12 +8,13 @@ SRC = Path(__file__).resolve().parent.parent / "src"
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
-    for var in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "READ_ALOUD_HOME"):
+    for var in ("XDG_CONFIG_HOME", "XDG_STATE_HOME", "XDG_DATA_HOME", "READ_TO_ME_HOME"):
         monkeypatch.delenv(var, raising=False)                # a fake HOME alone isolates nothing (review N1)
     monkeypatch.syspath_prepend(str(SRC))
-    sys.modules.pop("read_aloud_setup", None)
-    mod = importlib.import_module("read_aloud_setup")
+    sys.modules.pop("read_to_me_setup", None)
+    mod = importlib.import_module("read_to_me_setup")
     assert str(mod.CONFIG_DIR).startswith(str(tmp_path)) and str(mod.APP).startswith(str(tmp_path))
+    assert all(str(x).startswith(str(tmp_path)) for x in (mod.OLD_APP, mod.OLD_CFG, mod.OLD_STATE))
     (tmp_path / ".config/hypr").mkdir(parents=True)
     (tmp_path / ".config/omarchy/extensions").mkdir(parents=True)
     return mod
@@ -58,11 +59,11 @@ def test_migration_removes_only_our_lines(setup):
     text = m.read_text()
     assert "readaloud" not in text and '// "about": {"label": "About"},' in text
     assert setup.jsonc_ok(text) and '"mine": {"label": "Mine"}\n' in text
-    assert list(setup.HYPR.glob("bindings.lua.bak.read-aloud-*"))
+    assert list(setup.HYPR.glob("bindings.lua.bak.read-to-me-*"))
 
 
 OUR_BINDS = json.dumps([{"modmask": m, "key": "R", "arg": "1", "description": d} for m, d in
-                        ((64, "Read aloud (highlight / page / file)"), (65, "Stop reading aloud"), (72, "Read Aloud menu"))])
+                        ((64, "Read to me (highlight / page / file)"), (65, "Stop reading to me"), (72, "Read to Me menu"))])
 
 
 def fake_hypr(setup, monkeypatch, errors=("", ""), binds_after=OUR_BINDS):
@@ -86,7 +87,7 @@ def test_keys_line_added_once_and_removed_cleanly(setup, monkeypatch):
     fake_hypr(setup, monkeypatch)
     setup.add_keys(); setup.add_keys()
     assert b.read_text().count(setup.MARK) == 1
-    assert "hypr/read-aloud.lua" in b.read_text()
+    assert "hypr/read-to-me.lua" in b.read_text()
     setup.remove_keys()
     assert b.read_text() == 'o.bind("SUPER + RETURN", "Terminal", "foot")\n'
 
@@ -153,7 +154,7 @@ def test_symlinked_config_stays_a_symlink(setup, tmp_path):
 
 
 def test_uninstall_deletes_only_what_setup_made(setup, monkeypatch):
-    """Review F4: READ_ALOUD_HOME may hold other things."""
+    """Review F4: READ_TO_ME_HOME may hold other things."""
     (setup.APP / "venv/bin").mkdir(parents=True); (setup.APP / "models").mkdir()
     (setup.APP / "my-notes.txt").write_text("keep me")
     monkeypatch.setattr(setup, "run", lambda *a, **k: type("R", (), {"stdout": ""})())

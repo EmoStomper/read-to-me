@@ -1,5 +1,5 @@
 name: Feature idea
-description: Something Read Aloud could do
+description: Something Read to Me could do
 labels: [enhancement]
 body:
   - type: textarea

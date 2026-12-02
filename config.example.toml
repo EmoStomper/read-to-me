@@ -1,5 +1,5 @@
-# Read Aloud settings (read-aloud --help). Delete a line to use the default.
-voice = "af_heart"        # read-aloud --voices to list; British voices (bf_/bm_) use British pronunciation
+# Read to Me settings (read-to-me --help). Delete a line to use the default.
+voice = "af_heart"        # read-to-me --voices to list; British voices (bf_/bm_) use British pronunciation
 speed = 1.0               # starting speed; Faster/Slower in the menu is remembered
 threads = 3               # CPU threads for speech (CPU only, never the GPU)
 announce_author = true    # say "By <author>" after an article title

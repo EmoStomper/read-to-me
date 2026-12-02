@@ -2,8 +2,8 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 
-// Read Aloud's background half. While the plugin is enabled it runs one `wl-paste --primary --watch`, which
-// notes when and in which window text was last highlighted (bin/read-aloud-mark), so Super+R reads a fresh
+// Read to Me's background half. While the plugin is enabled it runs one `wl-paste --primary --watch`, which
+// notes when and in which window text was last highlighted (bin/read-to-me-mark), so Super+R reads a fresh
 // highlight and ignores a stale one. Speech itself runs outside the shell, started by Super+R.
 Item {
   id: root
@@ -14,11 +14,11 @@ Item {
 
   readonly property string pluginDir: decodeURIComponent(Qt.resolvedUrl(".").toString().replace(/^file:\/\//, ""))
   readonly property string home: String(Quickshell.env("HOME") || "")
-  readonly property string appDir: String(Quickshell.env("READ_ALOUD_HOME") || (root.home + "/.local/share/read-aloud"))
+  readonly property string appDir: String(Quickshell.env("READ_TO_ME_HOME") || (root.home + "/.local/share/read-to-me"))
 
   Process {
     id: watcher
-    command: ["wl-paste", "--primary", "--watch", root.pluginDir + "bin/read-aloud-mark"]
+    command: ["wl-paste", "--primary", "--watch", root.pluginDir + "bin/read-to-me-mark"]
     running: true
     // wl-paste exits if the compositor restarts its data device; start it again a little later, backing off,
     // and give up after 10 quick failures in a row (wl-paste missing) rather than retrying forever.
@@ -52,11 +52,11 @@ Item {
     running: true
     onExited: (code) => {
       if (code === 0) return
-      var setup = root.pluginDir + "bin/read-aloud-setup"
-      Quickshell.execDetached(["notify-send", "-a", "Read Aloud", "-i", "audio-speakers", "--", "Read Aloud",
+      var setup = root.pluginDir + "bin/read-to-me-setup"
+      Quickshell.execDetached(["notify-send", "-a", "Read to Me", "-i", "audio-speakers", "--", "Read to Me",
         code === 1
           ? "One more step: run " + setup + " in a terminal to download the voice and add the Super+R keys."
-          : "Read Aloud was updated. Run read-aloud-setup in a terminal to finish the update."])
+          : "Read to Me was updated. Run read-to-me-setup in a terminal to finish the update."])
     }
   }
 }

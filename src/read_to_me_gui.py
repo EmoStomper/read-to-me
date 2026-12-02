@@ -1,11 +1,11 @@
 #!/usr/bin/python
-"""Read Aloud player: a small floating window that shows the sentence being spoken, progress and
+"""Read to Me player: a small floating window that shows the sentence being spoken, progress and
 controls. Styled from the current Omarchy theme (colors.toml) and follows theme changes live.
 Click or drag the progress line to jump anywhere (also after Stop). Drop a file or link on it, or paste
 with Ctrl+V. Move it with Super + drag. Closing it doesn't stop reading.
 
-  read-aloud-gui          open (stays open)
-  read-aloud-gui --auto   opened by read-aloud: closes itself a few seconds after reading ends
+  read-to-me-gui          open (stays open)
+  read-to-me-gui --auto   opened by read-to-me: closes itself a few seconds after reading ends
 """
 import json, os, random, socket, subprocess, sys, time, tomllib
 from pathlib import Path
@@ -15,12 +15,12 @@ gi.require_version("Gtk", "4.0"); gi.require_version("Gdk", "4.0")
 from gi.repository import Gdk, Gio, GLib, Gtk, Pango
 
 RUN = (Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR")
-       else Path.home() / ".cache/read-aloud/run") / "read-aloud"
-CLI = str(Path(__file__).resolve().parent.parent / "bin" / "read-aloud")   # next to us, in the plugin
-APP_ID = "io.github.emostomper.ReadAloud"
-STATE = Path((os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")) / "read-aloud"
+       else Path.home() / ".cache/read-to-me/run") / "read-to-me"
+CLI = str(Path(__file__).resolve().parent.parent / "bin" / "read-to-me")   # next to us, in the plugin
+APP_ID = "io.github.emostomper.ReadToMe"
+STATE = Path((os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")) / "read-to-me"
 POSITIONS = STATE / "positions.json"
-VOLUME = STATE / "volume"                     # 0–100, remembered; read-aloud starts mpv at this volume
+VOLUME = STATE / "volume"                     # 0–100, remembered; read-to-me starts mpv at this volume
 STOPPED_FOR = 2 * 3600        # offer to resume something stopped within the last 2 hours
 THEME = Path((os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")) / "omarchy/current/theme"
 FALLBACK = {"background": "#0E2A2E", "foreground": "#EAF6EF", "accent": "#FFB86B",
@@ -147,7 +147,7 @@ def cli(*args):
 
 class Player(Gtk.ApplicationWindow):
     def __init__(self, app, auto):
-        super().__init__(application=app, title="Read Aloud")
+        super().__init__(application=app, title="Read to Me")
         self.auto, self.idle_ticks, self.state = auto, 0, None
         self.idx, self.total, self.drag_x, self.hold_until, self.hold_idx = 0, 1, None, 0, 0
         self.load_paused, self.pulse = False, 0

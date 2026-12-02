@@ -1,6 +1,6 @@
 # Third-party software
 
-Read Aloud's own code is MIT licensed ([LICENSE](LICENSE)). It bundles no third-party code. `read-aloud-setup` downloads the items below onto your machine, into `~/.local/share/read-aloud`, at the exact versions and hashes in [`requirements.lock`](requirements.lock). They run as separate libraries under their own licences.
+Read to Me's own code is MIT licensed ([LICENSE](LICENSE)). It bundles no third-party code. `read-to-me-setup` downloads the items below onto your machine, into `~/.local/share/read-to-me`, at the exact versions and hashes in [`requirements.lock`](requirements.lock). They run as separate libraries under their own licences.
 
 ## Voice model
 

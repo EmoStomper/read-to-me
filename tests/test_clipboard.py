@@ -121,7 +121,7 @@ def test_n1_password_on_primary_selection_is_never_read(ra, desk):
     with pytest.raises(ra.Fail):
         ra.context_source(ra.load_config())
     import sys
-    sys.argv = ["read-aloud", "--selection", "--print"]
+    sys.argv = ["read-to-me", "--selection", "--print"]
     with pytest.raises(SystemExit):
         ra.main()
     assert "private" in d.notes[-1]

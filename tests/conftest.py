@@ -1,4 +1,4 @@
-"""Tests import src/read_aloud.py with private runtime/state dirs and a fake clipboard. No audio, no Hyprland."""
+"""Tests import src/read_to_me.py with private runtime/state dirs and a fake clipboard. No audio, no Hyprland."""
 import importlib, sys
 from pathlib import Path
 import pytest
@@ -12,8 +12,8 @@ def ra(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.syspath_prepend(str(SRC))
-    sys.modules.pop("read_aloud", None)
-    mod = importlib.import_module("read_aloud")
+    sys.modules.pop("read_to_me", None)
+    mod = importlib.import_module("read_to_me")
     mod.private_dirs()
     monkeypatch.setattr(mod, "notify", lambda msg, title="": FakeDesktop.notes.append(msg))
     monkeypatch.setattr(mod, "wait_for_release", lambda: None)

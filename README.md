@@ -1,4 +1,4 @@
-# Read Aloud
+# Read to Me
 
 Offline text-to-speech for [Omarchy](https://omarchy.org). Press **Super + R** and it reads what you're looking at — the article in your browser tab, the document you selected, or the text you highlighted — in a natural [Kokoro](https://huggingface.co/hexgrad/Kokoro-82M) voice, with a small floating player you can drag anywhere.
 
@@ -14,10 +14,10 @@ Speech is made on your machine: no accounts, no cloud voices, no analytics. The 
 | **Super + R** in a browser (Chromium, Chrome, Brave, Edge, Vivaldi, Firefox, Zen, LibreWolf) | The current tab's article: title, author and body only — no menus, ads, comments or reference lists |
 | **Super + R** in a file manager (Nautilus, Thunar, Nemo, Dolphin, PCManFM, Caja) | The selected file(s) |
 | **Super + R** anywhere else, nothing highlighted | Tells you what's on the clipboard (a link, files, or how many words, never the content) and reads it if you press **Super + R** again within 5 seconds |
-| Right-click a file → **Open With → Read Aloud** | PDF, EPUB, DOCX, Markdown, HTML, plain text |
+| Right-click a file → **Open With → Read to Me** | PDF, EPUB, DOCX, Markdown, HTML, plain text |
 | Drop a file or link on the player, or **Ctrl + V** | That file or link |
 
-**Safety by design.** Read Aloud only presses keys for you (Ctrl+C, and Ctrl+L for the tab's address) in browsers and file managers, and only after checking which window is focused. Terminals, editors, VMs, remote desktops and games never get keys, so highlight there instead. Web terminals inside a browser tab (ttyd, Cockpit, Jupyter and similar) are skipped when their tab title gives them away; if yours doesn't, highlight there too. It never clears your clipboard: when it copies something to look at it, your earlier clipboard is put back (text, a screenshot, or a plain list of files), and formatted text comes back as plain text. If the clipboard holds anything it couldn't put back exactly (a password, files copied in a file manager, app data such as layers or nodes, an image together with text), it doesn't copy at all; highlight the text instead. Clipboards copied by a password manager are never read. Highlighted text that looks like a file path is read as text, never opened.
+**Safety by design.** Read to Me only presses keys for you (Ctrl+C, and Ctrl+L for the tab's address) in browsers and file managers, and only after checking which window is focused. Terminals, editors, VMs, remote desktops and games never get keys, so highlight there instead. Web terminals inside a browser tab (ttyd, Cockpit, Jupyter and similar) are skipped when their tab title gives them away; if yours doesn't, highlight there too. It never clears your clipboard: when it copies something to look at it, your earlier clipboard is put back (text, a screenshot, or a plain list of files), and formatted text comes back as plain text. If the clipboard holds anything it couldn't put back exactly (a password, files copied in a file manager, app data such as layers or nodes, an image together with text), it doesn't copy at all; highlight the text instead. Clipboards copied by a password manager are never read. Highlighted text that looks like a file path is read as text, never opened.
 
 Pages that only show content to your logged-in browser (Claude, Google Docs, Notion, …) can't be fetched, so it tells you to **Ctrl + A** and press **Super + R** instead of reading a stub. Brave Speedreader + Ctrl + A works the same way for paywalled articles.
 
@@ -35,13 +35,13 @@ PDFs are read in column order with running headers, footers and page numbers rem
 
 Long articles and books resume where you stopped; *Restart* in the menu starts over.
 
-**What is kept on your machine.** Resume positions (`~/.local/state/read-aloud/positions.json`) store a hash of the source, the sentence number and a time: no titles, paths or links. Entries older than 90 days are dropped, and at most 200 are kept. The text being read sits in `$XDG_RUNTIME_DIR/read-aloud` (memory only, cleared at logout; Read Aloud also removes it once it's older than 2 hours, the next time it runs). Files are readable by you only. Your media controls (MPRIS) show the title of what's being read, like any music player.
+**What is kept on your machine.** Resume positions (`~/.local/state/read-to-me/positions.json`) store a hash of the source, the sentence number and a time: no titles, paths or links. Entries older than 90 days are dropped, and at most 200 are kept. The text being read sits in `$XDG_RUNTIME_DIR/read-to-me` (memory only, cleared at logout; Read to Me also removes it once it's older than 2 hours, the next time it runs). Files are readable by you only. Your media controls (MPRIS) show the title of what's being read, like any music player.
 
 **Player window** (opens automatically while reading, closes itself when done): the current sentence, progress, time left and speed, plus back / pause / forward / slower / faster, a volume slider (remembered) and stop. It floats, stays on top, doesn't steal focus, follows your Omarchy theme live, and moves with **Super + drag**. When focused: Space pauses, ← → skip sentences, + − change speed, ↑ ↓ volume, M mutes, Esc closes (reading continues).
 
 ## Install
 
-Read Aloud is an [Omarchy plugin](https://github.com/omacom/omarchy-plugin-marketplace). First the system packages it uses:
+Read to Me is an [Omarchy plugin](https://github.com/omacom/omarchy-plugin-marketplace). First the system packages it uses:
 
 ```bash
 sudo pacman -S --needed mpv wl-clipboard poppler libnotify uv curl python-gobject gtk4
@@ -50,25 +50,25 @@ sudo pacman -S --needed mpv wl-clipboard poppler libnotify uv curl python-gobjec
 Then add the plugin and run its setup once:
 
 ```bash
-omarchy plugin add https://github.com/EmoStomper/read-aloud --enable
-~/.config/omarchy/plugins/io.github.emostomper.read-aloud/bin/read-aloud-setup
+omarchy plugin add https://github.com/EmoStomper/read-to-me --enable
+~/.config/omarchy/plugins/io.github.emostomper.read-to-me/bin/read-to-me-setup
 ```
 
 Setup checks everything before it changes anything, then:
 
-- creates a Python 3.12 environment in `~/.local/share/read-aloud` from hash-locked packages, and downloads the Kokoro voice (~330 MB, SHA-256 verified). About 1.2 GB in all.
-- links `read-aloud`, `read-aloud-gui` and `read-aloud-setup` into `~/.local/bin`, and adds *Open With → Read Aloud* for documents. If adding it would change which app opens a file type on double-click, setup asks to keep your previous app (and `--uninstall` undoes that). For a type no other app opens, Read Aloud may become the app that does.
-- **asks** before adding the keys. If you say yes, it adds one line to `~/.config/hypr/bindings.lua` that loads the plugin's [`hypr/read-aloud.lua`](hypr/read-aloud.lua) (Super+R, Super+Shift+R, Super+Alt+R and the player's window rule). It backs the file up first, undoes the change if Hyprland reports an error, and won't touch keys you already use for something else.
+- creates a Python 3.12 environment in `~/.local/share/read-to-me` from hash-locked packages, and downloads the Kokoro voice (~330 MB, SHA-256 verified). About 1.2 GB in all.
+- links `read-to-me`, `read-to-me-gui` and `read-to-me-setup` into `~/.local/bin`, and adds *Open With → Read to Me* for documents. If adding it would change which app opens a file type on double-click, setup asks to keep your previous app (and `--uninstall` undoes that). For a type no other app opens, Read to Me may become the app that does.
+- **asks** before adding the keys. If you say yes, it adds one line to `~/.config/hypr/bindings.lua` that loads the plugin's [`hypr/read-to-me.lua`](hypr/read-to-me.lua) (Super+R, Super+Shift+R, Super+Alt+R and the player's window rule). It backs the file up first, undoes the change if Hyprland reports an error, and won't touch keys you already use for something else.
 
 The plugin's background service only watches when text gets highlighted (not what), so Super+R can tell a fresh highlight from a stale one. Nothing else runs until you press a key.
 
-Updates: `omarchy plugin update io.github.emostomper.read-aloud`, then run `read-aloud-setup` again (safe to repeat).
+Updates: `omarchy plugin update io.github.emostomper.read-to-me`, then run `read-to-me-setup` again (safe to repeat).
 
 ## Remove
 
 ```bash
-read-aloud-setup --uninstall
-omarchy plugin remove io.github.emostomper.read-aloud
+read-to-me-setup --uninstall
+omarchy plugin remove io.github.emostomper.read-to-me
 ```
 
 The first removes the keys line, the launchers and the *Open With* entry, and asks before deleting the speech engine and your settings. If you only remove the plugin, the keys line in `bindings.lua` just stops doing anything.
@@ -76,24 +76,24 @@ The first removes the keys line, the launchers and the *Open With* entry, and as
 ## Command line
 
 ```bash
-read-aloud https://example.com/article      # title + body only
-read-aloud report.pdf notes.docx book.epub  # read in order
-echo "some text" | read-aloud
-read-aloud --text "some text"                # text is always read as text, never opened as a file
-read-aloud --print URL                      # show exactly what would be read
-read-aloud --out article.wav URL            # save audio instead of playing
-read-aloud --pause | --stop | --back | --forward | --faster | --slower | --status | --restart
-read-aloud --player                         # open the player window
-read-aloud --voices                         # list voices
-read-aloud --set-voice bf_emma              # change the voice
+read-to-me https://example.com/article      # title + body only
+read-to-me report.pdf notes.docx book.epub  # read in order
+echo "some text" | read-to-me
+read-to-me --text "some text"                # text is always read as text, never opened as a file
+read-to-me --print URL                      # show exactly what would be read
+read-to-me --out article.wav URL            # save audio instead of playing
+read-to-me --pause | --stop | --back | --forward | --faster | --slower | --status | --restart
+read-to-me --player                         # open the player window
+read-to-me --voices                         # list voices
+read-to-me --set-voice bf_emma              # change the voice
 ```
 
 ## Configuration
 
-`~/.config/read-aloud/config.toml`:
+`~/.config/read-to-me/config.toml`:
 
 ```toml
-voice = "af_heart"        # read-aloud --voices; bf_/bm_ voices use British pronunciation
+voice = "af_heart"        # read-to-me --voices; bf_/bm_ voices use British pronunciation
 speed = 1.0               # Faster/Slower in the menu is remembered
 threads = 3               # CPU threads for speech (never the GPU)
 announce_author = true
@@ -104,16 +104,16 @@ pdf_layout = false
 show_player = true
 ```
 
-Troubleshooting: runs started from a hotkey log to `$XDG_RUNTIME_DIR/read-aloud/last.log`, and any error also shows as a notification.
+Troubleshooting: runs started from a hotkey log to `$XDG_RUNTIME_DIR/read-to-me/last.log`, and any error also shows as a notification.
 
 ## Help and bugs
 
-Run `read-aloud --doctor` first: it checks the install and says what to fix. For bugs, open an issue with its output. Security problems: please report privately, see [SECURITY.md](SECURITY.md).
+Run `read-to-me --doctor` first: it checks the install and says what to fix. For bugs, open an issue with its output. Security problems: please report privately, see [SECURITY.md](SECURITY.md).
 
 ## Support
 
-Read Aloud is free and always will be. If it saves you time, you can [buy me a coffee on Ko-fi](https://ko-fi.com/emostomper). ☕
+Read to Me is free and always will be. If it saves you time, you can [buy me a coffee on Ko-fi](https://ko-fi.com/emostomper). ☕
 
 ## Credits & licenses
 
-Read Aloud is MIT licensed and bundles no third-party code. Setup installs [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0) through [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) (MIT), with phonemizer and espeak-ng (both GPL-3.0-or-later) for pronunciation, [trafilatura](https://github.com/adbar/trafilatura) (Apache-2.0) for articles, and a few more libraries. The full list with versions and licences is in [THIRD_PARTY.md](THIRD_PARTY.md).
+Read to Me is MIT licensed and bundles no third-party code. Setup installs [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) (Apache-2.0) through [kokoro-onnx](https://github.com/thewh1teagle/kokoro-onnx) (MIT), with phonemizer and espeak-ng (both GPL-3.0-or-later) for pronunciation, [trafilatura](https://github.com/adbar/trafilatura) (Apache-2.0) for articles, and a few more libraries. The full list with versions and licences is in [THIRD_PARTY.md](THIRD_PARTY.md).

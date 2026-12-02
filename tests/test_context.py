@@ -102,6 +102,6 @@ def test_nautilus_selected_files(ra, desk, tmp_path):
             d.clip = {"text/uri-list": f"file://{f}".encode()}
         return out
     d.sh = sh
-    import read_aloud
-    read_aloud.sh = sh
+    import read_to_me
+    read_to_me.sh = sh
     assert ra.context_source(ra.load_config()) == [("file", str(f))]

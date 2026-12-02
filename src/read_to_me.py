@@ -1,31 +1,31 @@
-"""read-aloud: read an article, a document, or text aloud with Kokoro TTS (offline, CPU only).
+"""read-to-me: read an article, a document, or text aloud with Kokoro TTS (offline, CPU only).
 
-  read-aloud https://example.com/article     article title + body only (menus/ads/comments dropped)
-  read-aloud report.pdf notes.docx book.epub file.md file.txt   (several are read in order)
-  read-aloud --text "some text"              or pipe text in:  echo hi | read-aloud
-  read-aloud --context                       what Super+R does: fresh highlight > browser page > selected files
+  read-to-me https://example.com/article     article title + body only (menus/ads/comments dropped)
+  read-to-me report.pdf notes.docx book.epub file.md file.txt   (several are read in order)
+  read-to-me --text "some text"              or pipe text in:  echo hi | read-to-me
+  read-to-me --context                       what Super+R does: fresh highlight > browser page > selected files
                                              > clipboard (press twice); pauses/resumes if already reading
-  read-aloud --clipboard | --selection       read the clipboard / the highlighted text
-  read-aloud --print SRC                     only show the text that would be read
-  read-aloud --out talk.wav SRC              save to .wav/.flac instead of playing
+  read-to-me --clipboard | --selection       read the clipboard / the highlighted text
+  read-to-me --print SRC                     only show the text that would be read
+  read-to-me --out talk.wav SRC              save to .wav/.flac instead of playing
 Controls while reading:
   --pause  --stop  --faster  --slower  --back  --forward  --status  --restart (ignore saved position)
   --seek N (go to sentence N)  --resume (continue the last thing read, even after --stop)
-  --player                                   open the floating player window (read-aloud-gui)
+  --player                                   open the floating player window (read-to-me-gui)
   --menu                                     the Super+Alt+R menu;  --set-voice bf_emma  change the voice
   --doctor                                   check the install (safe to paste into a bug report);  --version
-Options: --voice af_heart (see --voices), --speed 1.0. Config: ~/.config/read-aloud/config.toml
+Options: --voice af_heart (see --voices), --speed 1.0. Config: ~/.config/read-to-me/config.toml
 """
 import argparse, fcntl, hashlib, json, os, queue, re, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
 
-HOME = Path((os.environ.get("READ_ALOUD_HOME") or Path.home() / ".local/share/read-aloud"))
+HOME = Path((os.environ.get("READ_TO_ME_HOME") or Path.home() / ".local/share/read-to-me"))
 MODEL = HOME / "models" / "kokoro-v1.0.onnx"
 VOICES = HOME / "models" / "voices-v1.0.bin"
 RUN = (Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR")
-       else Path.home() / ".cache/read-aloud/run") / "read-aloud"        # never a shared /tmp
-STATE = Path((os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")) / "read-aloud"
-CONFIG = Path((os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")) / "read-aloud" / "config.toml"
+       else Path.home() / ".cache/read-to-me/run") / "read-to-me"        # never a shared /tmp
+STATE = Path((os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")) / "read-to-me"
+CONFIG = Path((os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")) / "read-to-me" / "config.toml"
 PIDFILE, SOCK, SESSION, SELFILE = RUN / "pid", RUN / "mpv.sock", RUN / "session.json", RUN / "selection.json"
 CONSUMED = RUN / "selection-consumed"                    # highlights marked before this time were already read
 ARMED = RUN / "armed.json"                               # first Super+R that would read the clipboard: {time, sig}
@@ -69,20 +69,20 @@ def load_config():
         try:
             cfg.update(tomllib.loads(CONFIG.read_text()))
         except Exception as e:
-            notify(f"Ignoring a bad setting in ~/.config/read-aloud/config.toml: {type(e).__name__}")
+            notify(f"Ignoring a bad setting in ~/.config/read-to-me/config.toml: {type(e).__name__}")
     for k in DEFAULTS:
-        v = os.environ.get(f"READ_ALOUD_{k.upper()}")
+        v = os.environ.get(f"READ_TO_ME_{k.upper()}")
         if v is not None:
             cfg[k] = type(DEFAULTS[k])(v) if not isinstance(DEFAULTS[k], bool) else v.lower() in ("1", "true", "yes")
     return cfg
 
 
-def notify(msg, title="Read Aloud"):
+def notify(msg, title="Read to Me"):
     print(msg, file=sys.stderr)
     if not sys.stderr.isatty():
         import html                                      # notification bodies are markup: show titles as written
         try:
-            subprocess.run(["notify-send", "-a", "Read Aloud", "-i", "audio-speakers", "--", title,
+            subprocess.run(["notify-send", "-a", "Read to Me", "-i", "audio-speakers", "--", title,
                             html.escape(msg, quote=False)], check=False)
         except FileNotFoundError:
             pass
@@ -528,7 +528,7 @@ def is_text_type(t):
 
 
 class ClipboardUnsafe(Exception):
-    """The clipboard holds something Read Aloud couldn't put back exactly, so it must not copy over it."""
+    """The clipboard holds something Read to Me couldn't put back exactly, so it must not copy over it."""
 
 
 def clip_save(types):
@@ -581,8 +581,8 @@ def clip_restore(saved):
 
 
 def is_private(types):
-    """The clipboard is marked sensitive by a password manager, and isn't the copy Read Aloud itself put back.
-    Read Aloud never restores a private clipboard, so a match on the exact bytes it wrote is safe."""
+    """The clipboard is marked sensitive by a password manager, and isn't the copy Read to Me itself put back.
+    Read to Me never restores a private clipboard, so a match on the exact bytes it wrote is safe."""
     if PRIVATE_HINT not in types:
         return False
     try:
@@ -777,14 +777,14 @@ def context_source(cfg):
                 if URL.match(url):
                     return [("url", url)]
     except FocusChanged:
-        notify("The window changed while Read Aloud was looking at it. Press Super+R again."); return []
+        notify("The window changed while Read to Me was looking at it. Press Super+R again."); return []
     except KeysUnsupported:                            # this Hyprland can't send keys: highlights still work
         no_keys = " (This Hyprland can't send keys, so pages and files need a highlight or a copy first.)"
     except ClipboardUnsafe as why:
         if str(why) == "private":
-            raise Fail("Your clipboard holds a password, so Read Aloud won't copy over it or read it. "
+            raise Fail("Your clipboard holds a password, so Read to Me won't copy over it or read it. "
                        "Highlight the text, then press Super+R.")
-        no_keys = (" (Your clipboard holds something Read Aloud couldn't put back exactly, so it didn't copy "
+        no_keys = (" (Your clipboard holds something Read to Me couldn't put back exactly, so it didn't copy "
                    "from this window. Highlight the text instead.)")
     else:
         no_keys = ""
@@ -869,9 +869,9 @@ def mpv_cmd(*command):
 
 
 def is_ours(pg):
-    """The process group still belongs to a Read Aloud reader (a stale pid may have been reused by anything)."""
+    """The process group still belongs to a Read to Me reader (a stale pid may have been reused by anything)."""
     try:
-        return b"read_aloud" in Path(f"/proc/{pg}/cmdline").read_bytes()
+        return b"read_to_me" in Path(f"/proc/{pg}/cmdline").read_bytes()
     except OSError:
         return False
 
@@ -1128,7 +1128,7 @@ def tts(cfg):
 
 def open_player(auto=False):
     """Open the floating player (single instance: a second call just raises the existing window)."""
-    subprocess.Popen([str(BIN / "read-aloud-gui")] + (["--auto"] if auto else []),
+    subprocess.Popen([str(BIN / "read-to-me-gui")] + (["--auto"] if auto else []),
                      start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -1176,18 +1176,18 @@ def speak(title, chunks, key, cfg, restart=False, start=None, gen=None, sources=
     except (FileNotFoundError, ValueError):
         volume = 100
     mpv = subprocess.Popen(["mpv", "--no-video", "--really-quiet", "--idle=no", f"--speed={speed}", f"--volume={volume}", f"--pause={'yes' if paused else 'no'}",
-                            f"--input-ipc-server={SOCK}", "--force-media-title=Read Aloud",
+                            f"--input-ipc-server={SOCK}", "--force-media-title=Read to Me",
                             "--demuxer=rawaudio", "--demuxer-rawaudio-format=floatle",
                             f"--demuxer-rawaudio-rate={RATE}", "--demuxer-rawaudio-channels=1",
                             "--cache=yes", "--demuxer-seekable-cache=yes", "--demuxer-max-back-bytes=512MiB",
-                            *os.environ.get("READ_ALOUD_MPV_ARGS", "").split(), "-"], stdin=subprocess.PIPE)
+                            *os.environ.get("READ_TO_ME_MPV_ARGS", "").split(), "-"], stdin=subprocess.PIPE)
     if gen is not None and (p := pending()) and p.get("gen") == gen:
         if bool(p.get("paused")) != paused:              # pause pressed in the last instant: follow it
             time.sleep(0.2); mpv_cmd("set_property", "pause", bool(p.get("paused")))
         p["started"] = True; write_json(PENDING, p)
     def media_title():                                   # set over IPC, so the title isn't visible in `ps`
         for _ in range(50):
-            if mpv_ok("set_property", "force-media-title", title or "Read Aloud"):
+            if mpv_ok("set_property", "force-media-title", title or "Read to Me"):
                 return
             time.sleep(0.1)
     threading.Thread(target=media_title, daemon=True).start()
@@ -1256,13 +1256,13 @@ def pick(prompt, options, selected=None):
     try:
         r = subprocess.run(["omarchy-menu-select", prompt, *options, *extra], capture_output=True, text=True)
     except FileNotFoundError:
-        raise Fail("The Read Aloud menu needs Omarchy's menu (omarchy-menu-select). "
-                   "Use the player window or read-aloud --help instead.")
+        raise Fail("The Read to Me menu needs Omarchy's menu (omarchy-menu-select). "
+                   "Use the player window or read-to-me --help instead.")
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
 def menu(cfg):
-    choice = pick("Read Aloud", [f"{icon}\t{label}" for icon, label, _ in MENU])
+    choice = pick("Read to Me", [f"{icon}\t{label}" for icon, label, _ in MENU])
     flag = next((f for _, label, f in MENU if label == choice), "")
     if choice == "Voice":
         labels = {label: v for v, label in VOICE_MENU}
@@ -1271,7 +1271,7 @@ def menu(cfg):
         if voice:
             set_voice(voice)
     elif flag:
-        subprocess.Popen([str(BIN / "read-aloud"), flag], start_new_session=True,
+        subprocess.Popen([str(BIN / "read-to-me"), flag], start_new_session=True,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
@@ -1309,8 +1309,8 @@ MODEL_SHA = {"kokoro-v1.0.onnx": "beb0d1848dee9a49da392cc3df26958d46cfa35d321edf
 
 
 def is_our_bind(b):
-    """Lua binds show up with a number as their command, so Read Aloud's keys are known by their descriptions."""
-    return bool(re.search(r"read(ing)? aloud|read-aloud", f"{b.get('description', '')} {b.get('arg', '')}", re.I))
+    """Lua binds show up with a number as their command, so Read to Me's keys are known by their descriptions."""
+    return bool(re.search(r"read(ing)? aloud|read-to-me", f"{b.get('description', '')} {b.get('arg', '')}", re.I))
 
 
 def doctor(cfg):
@@ -1324,7 +1324,7 @@ def doctor(cfg):
         print(f"  {'PASS' if ok else 'FAIL'}  {name}{'  (' + clean(detail) + ')' if detail else ''}")
 
     hypr = json.loads(sh("hyprctl", "version", "-j") or "{}") if shutil.which("hyprctl") else {}
-    print(f"Read Aloud {version()} · Python {platform.python_version()} · Hyprland {hypr.get('tag', '?')} · "
+    print(f"Read to Me {version()} · Python {platform.python_version()} · Hyprland {hypr.get('tag', '?')} · "
           f"{clean(BIN.parent)}")
     missing = [c for c in ("mpv", "wl-paste", "wl-copy", "pdftotext", "pdfinfo", "notify-send", "hyprctl",
                            "omarchy-menu-select") if not shutil.which(c)]
@@ -1335,11 +1335,11 @@ def doctor(cfg):
     for name, digest in MODEL_SHA.items():
         f = HOME / "models" / name
         ok = f.exists() and hashlib.sha256(f.read_bytes()).hexdigest() == digest
-        check(f"voice file {name}", ok, "" if ok else "missing or damaged: run read-aloud-setup")
-    watching = "read-aloud-mark" in sh("pgrep", "-af", "wl-paste --primary --watch") or \
+        check(f"voice file {name}", ok, "" if ok else "missing or damaged: run read-to-me-setup")
+    watching = "read-to-me-mark" in sh("pgrep", "-af", "wl-paste --primary --watch") or \
                "--mark-selection" in sh("pgrep", "-af", "wl-paste --primary --watch")
     check("highlight watcher running", watching, "" if watching else "enable the plugin: omarchy plugin enable "
-          "io.github.emostomper.read-aloud")
+          "io.github.emostomper.read-to-me")
     try:
         binds = json.loads(sh("hyprctl", "binds", "-j") or "[]")
     except json.JSONDecodeError:
@@ -1348,8 +1348,8 @@ def doctor(cfg):
                               (72, "Super+Alt+R", "--menu")):
         on_key = [b for b in binds if b.get("key", "").upper() == "R" and b.get("modmask") == mask]
         ours = [b for b in on_key if is_our_bind(b)]
-        check(f"{label} bound to Read Aloud", bool(ours) and len(on_key) == len(ours),
-              "not bound: run read-aloud-setup --keys" if not ours else
+        check(f"{label} bound to Read to Me", bool(ours) and len(on_key) == len(ours),
+              "not bound: run read-to-me-setup --keys" if not ours else
               "also bound to something else" if len(on_key) > len(ours) else "")
     keys = not sh("hyprctl", "eval", "if not hl.dsp.send_key_state then error('missing') end").startswith("error")
     check("Hyprland can send keys (page and file grab)", keys, "" if keys else "highlights still work")
@@ -1411,7 +1411,7 @@ def main():
     if a.help:
         print(__doc__); return
     if a.version:
-        print(f"Read Aloud {version()}"); return
+        print(f"Read to Me {version()}"); return
     if a.doctor:
         sys.exit(0 if doctor(cfg) else 1)
     if a.menu:
@@ -1504,7 +1504,7 @@ def main():
     except Fail as e:
         notify(str(e)); sys.exit(1)
     except TooSlow:
-        notify("This took too long to open, so Read Aloud gave up."); sys.exit(1)
+        notify("This took too long to open, so Read to Me gave up."); sys.exit(1)
 
     if a.print:
         print("\n".join(f"{c}{'  ⏸' if p >= 0.5 else ''}" for c, p in chunks)); return
