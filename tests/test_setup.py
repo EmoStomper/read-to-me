@@ -245,3 +245,59 @@ def test_n8_failed_write_undoes_the_whole_migration(setup, monkeypatch):
     setup.YES = True
     setup.migrate()
     assert b.read_text() == OLD_BINDINGS and a.read_text() == a_text
+
+
+# ---------------------------------------------------------------- release review R3-R6
+
+def test_settings_and_positions_carry_over(setup):
+    (setup.OLD_CFG).mkdir(parents=True); (setup.OLD_CFG / "config.toml").write_text(
+        '# Read Aloud settings (read-aloud --help).\nvoice = "bm_george"\n')
+    setup.OLD_STATE.mkdir(parents=True); (setup.OLD_STATE / "positions.json").write_text('{"abc": {"i": 4}}')
+    setup.STATE.mkdir(parents=True)                       # a CLI run already made the new state folder
+    setup.settings()
+    cfg = (setup.CFG / "config.toml").read_text()
+    assert 'voice = "bm_george"' in cfg and "Read to Me settings (read-to-me --help)" in cfg
+    pos = setup.STATE / "positions.json"
+    assert json.loads(pos.read_text()) == {"abc": {"i": 4}} and pos.stat().st_mode & 0o777 == 0o600
+    setup.settings()                                      # a second run changes nothing
+    assert json.loads(pos.read_text()) == {"abc": {"i": 4}}
+
+
+def test_broken_old_positions_dont_stop_setup(setup, capsys):
+    setup.OLD_STATE.mkdir(parents=True); (setup.OLD_STATE / "positions.json").write_text("{not json")
+    setup.settings()
+    assert (setup.CFG / "config.toml").exists() and not (setup.STATE / "positions.json").exists()
+    assert "start from the top" in capsys.readouterr().out
+
+
+def test_pre_rename_keys_line_counts_as_old(setup):
+    setup.BINDINGS.write_text('x\npcall(dofile, "/p/hypr/read-aloud.lua") -- Read Aloud keys (managed by read-aloud-setup)\n')
+    edits = setup.old_install_edits()
+    assert edits and edits[0][1] == [1] and not edits[0][2]
+
+
+def test_keys_line_from_another_folder_is_refreshed(setup, monkeypatch):
+    b = setup.BINDINGS
+    b.write_text(f'o.bind("SUPER + RETURN", "Terminal", "foot")\npcall(dofile, "/old/worktree/hypr/read-to-me.lua") {setup.MARK}\n')
+    setup.YES = True
+    fake_hypr(setup, monkeypatch)
+    setup.add_keys()
+    lines = b.read_text().splitlines()
+    assert lines[1] == setup.managed_line() and b.read_text().count(setup.MARK) == 1
+
+
+def test_old_leftovers_removed_only_when_unused(setup, monkeypatch):
+    monkeypatch.setattr(setup, "run", lambda *a, **k: type("R", (), {"stdout": "", "returncode": 0})())
+    setup.BIN.mkdir(parents=True); setup.APPS.mkdir(parents=True)
+    (setup.BIN / "read-aloud").symlink_to("/somewhere/read-aloud/bin/read-aloud")
+    (setup.BIN / "mine").symlink_to("/somewhere/else")
+    (setup.APPS / "read-aloud.desktop").write_text("[Desktop Entry]\nExec=/x/.local/bin/read-aloud %U\n")
+    (setup.OLD_APP / "models").mkdir(parents=True)
+    setup.YES = True
+    setup.BINDINGS.write_text('local read_aloud = "x"\no.bind("SUPER + R", "Read aloud (x)", read_aloud .. " --context")\n')
+    setup.old_leftovers()                                 # old keys still in use: nothing touched
+    assert (setup.BIN / "read-aloud").is_symlink() and (setup.APPS / "read-aloud.desktop").exists()
+    setup.BINDINGS.write_text("x\n")
+    setup.old_leftovers()
+    assert not (setup.BIN / "read-aloud").is_symlink() and not (setup.APPS / "read-aloud.desktop").exists()
+    assert (setup.BIN / "mine").is_symlink() and (setup.OLD_APP / "models").is_dir()   # --yes keeps the engine

@@ -21,7 +21,7 @@ CONFIG_DIR = Path((os.environ.get("XDG_CONFIG_HOME") or HOME / ".config"))
 CFG = CONFIG_DIR / "read-to-me"
 STATE = Path((os.environ.get("XDG_STATE_HOME") or HOME / ".local/state")) / "read-to-me"
 APPS = HOME / ".local/share/applications"
-OLD_APP = Path((os.environ.get("XDG_DATA_HOME") or HOME / ".local/share")) / "read-aloud"   # before the rename
+OLD_APP = HOME / ".local/share/read-aloud"          # the older Read Aloud install (install.sh), before the rename
 OLD_CFG = CONFIG_DIR / "read-aloud"
 OLD_STATE = STATE.with_name("read-aloud")
 DESKTOP = APPS / "read-to-me.desktop"
@@ -179,17 +179,40 @@ def launchers():
 
 def settings():
     CFG.mkdir(parents=True, exist_ok=True)
-    old = OLD_CFG / "config.toml"
     if not (CFG / "config.toml").exists():
-        if old.is_file():                                # keep the voice and speed chosen in the older install
-            shutil.copy(old, CFG / "config.toml")
-            print(f"    Settings copied from {old}")
-        else:
+        try:
+            carry_over_settings()
+        except (OSError, UnicodeDecodeError) as e:
+            print(f"    Couldn't copy the older install's settings ({e}); using the defaults.")
+        if not (CFG / "config.toml").exists():
             shutil.copy(PLUGIN / "config.example.toml", CFG / "config.toml")
-    if OLD_STATE.is_dir() and not STATE.exists():        # saved positions in long articles and books
-        shutil.copytree(OLD_STATE, STATE, symlinks=True)
-        STATE.chmod(0o700)
-        print(f"    Saved positions copied from {OLD_STATE}")
+    try:
+        carry_over_positions()
+    except (OSError, ValueError) as e:
+        print(f"    Couldn't copy the older install's saved positions ({e}); long articles will start from the top.")
+
+
+def carry_over_settings():
+    """Keep the voice and speed chosen in the older Read Aloud install."""
+    old = OLD_CFG / "config.toml"
+    if old.is_file() and not old.is_symlink():
+        text = old.read_text().replace("Read Aloud", "Read to Me").replace("read-aloud", "read-to-me")
+        write(CFG / "config.toml", text)
+        print(f"    Settings copied from {old}")
+
+
+def carry_over_positions():
+    """Saved places in long articles and books, unless this install already has its own."""
+    old, new = OLD_STATE / "positions.json", STATE / "positions.json"
+    if not old.is_file() or old.is_symlink() or new.exists():
+        return
+    data = json.loads(old.read_text())
+    STATE.mkdir(parents=True, exist_ok=True)
+    STATE.chmod(0o700)
+    fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w") as f:
+        json.dump(data, f)
+    print(f"    Saved positions copied from {OLD_STATE}")
 
 
 MIME_RECORD = STATE / "setup-mime-defaults.json"           # default apps setup pinned, so uninstall can undo it
@@ -247,9 +270,6 @@ def undo_open_with_defaults():
 
 # ---------------------------------------------------------------- the pre-plugin install (install.sh --omarchy)
 
-OLD_LINE = re.compile(r"read_aloud|read-aloud|Read Aloud|readaloud")
-
-
 def old_install_edits():
     """What install.sh --omarchy added: [(file, [line numbers to drop], problem or "")]. Only lines that are
     clearly ours; if something looks hand-edited (a bind split over lines, a rule without a clear end), that file
@@ -260,7 +280,7 @@ def old_install_edits():
     if b.exists():
         lines = b.read_text().splitlines()
         drop = [i for i, l in enumerate(lines) if MARK not in l and (
-            re.match(r"\s*-- (Read Aloud \(|Super\+R: highlighted)", l) or re.match(r"\s*local read_aloud = ", l)
+            "(managed by read-aloud-setup)" in l or re.match(r"\s*-- (Read Aloud \(|Super\+R: highlighted)", l) or re.match(r"\s*local read_aloud = ", l)
             or re.match(r"\s*o\.bind\(.*(read_aloud|Read Aloud menu)", l))]
         uses = [i for i, l in enumerate(lines) if "read_aloud" in l and i not in drop]
         problem = ("a Read Aloud bind is split over several lines" if any(not balanced(lines[i]) for i in drop) or uses
@@ -377,6 +397,40 @@ def migrate():
     run("pkill", "-f", r"wl-paste --primary --watch .*read-aloud --mark-selection")
 
 
+def old_leftovers():
+    """The older install's commands, "Open With" entry and engine, once nothing in the config uses them."""
+    if old_install_edits():
+        return                                           # its keys are still in use
+    gone = []
+    for name in ("read-aloud", "read-aloud-gui"):
+        link = BIN / name
+        if link.is_symlink() and re.search(r"read[-_]aloud", os.readlink(link)):
+            link.unlink()
+            gone.append(str(link))
+    desk = APPS / "read-aloud.desktop"
+    if desk.is_file() and not desk.is_symlink() and re.search(r"(?m)^Exec=.*read-aloud", desk.read_text()):
+        desk.unlink()
+        run("update-desktop-database", str(APPS))
+        gone.append(str(desk))
+    if gone:
+        say("Removed the older Read Aloud install's " + ", ".join(Path(g).name for g in gone))
+    parts = [OLD_APP / p for p in ("venv", "models", "__pycache__", "read_aloud.py", "read_aloud_gui.py")]
+    if any(p.exists() or p.is_symlink() for p in parts) and ask(
+            f"Delete the older install's speech engine and voice in {OLD_APP} (about 1.3 GB; Read to Me has its own)?",
+            default=False):
+        for p in parts:
+            if p.is_symlink() or p.is_file():
+                p.unlink()
+            elif p.is_dir():
+                shutil.rmtree(p)
+        try:
+            OLD_APP.rmdir()
+        except OSError:
+            pass                                         # something else is in there; leave it
+    elif any(p.exists() for p in parts):
+        print(f"    The older install's engine is still in {OLD_APP}; delete it once you're happy with Read to Me.")
+
+
 # ---------------------------------------------------------------- keys: one managed line in bindings.lua
 
 def managed_line():
@@ -386,6 +440,32 @@ def managed_line():
 
 def keys_present():
     return BINDINGS.exists() and MARK in BINDINGS.read_text()
+
+
+def keys_current():
+    return BINDINGS.exists() and managed_line() in BINDINGS.read_text().splitlines()
+
+
+def refresh_keys_line():
+    """The keys line points at another copy of the plugin (moved, or set up from a different folder): point it here."""
+    lines = BINDINGS.read_text().splitlines()
+    print(f"\nThe Read to Me keys line in {BINDINGS} points at another copy of the plugin. It will become:\n"
+          f"    {managed_line()}")
+    if not ask("Update it?"):
+        print("    Left as it is.")
+        return
+    before = config_errors()
+    saved = backup(BINDINGS)
+    write(BINDINGS, "\n".join(managed_line() if MARK in l else l for l in lines).rstrip("\n") + "\n")
+    run("hyprctl", "reload")
+    time.sleep(1)
+    after = config_errors()
+    if after and after != before:
+        restore(BINDINGS, saved)
+        run("hyprctl", "reload")
+        print(f"Hyprland reported an error, so the change was undone:\n{after}")
+        return
+    say(f"Super+R keys now load from {PLUGIN} (backup: {saved.name})")
 
 
 def key_conflicts():
@@ -427,7 +507,10 @@ def config_errors():
 
 def add_keys():
     if keys_present():
-        say("Super+R keys: already set up")
+        if keys_current():
+            say("Super+R keys: already set up")
+        else:
+            refresh_keys_line()
         return
     conflicts = key_conflicts()
     if conflicts is None:
@@ -546,6 +629,7 @@ def main():
     settings()
     open_with()
     migrate()
+    old_leftovers()
     if "--no-keys" not in args:
         add_keys()
     print("\nDone. Highlight some text and press Super+R, or try: read-to-me https://en.wikipedia.org/wiki/Speech_synthesis")

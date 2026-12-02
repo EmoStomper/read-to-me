@@ -104,7 +104,9 @@ CITATION = re.compile(r"\bRetrieved (on )?\d{1,2} \w+ \d{4}|\bRetrieved \w+ \d{1
                       r"Archived from the original|^\s*\d+( \d+)* \"|\bdoi:|\bISBN\b", re.I)
 END_SECTIONS = re.compile(r"^(references|notes|citations|sources|bibliography|external links|see also|"
                           r"further reading|footnotes|related (articles|stories|posts))\b", re.I)
-PROMO = re.compile(r"^\s*(related( stories| articles| coverage)?|read more|read next|also read|more from \w+|see also|watch|listen|recommended|don't miss|sign up)\s*[:|]\s*\S", re.I)   # in-text links to other articles
+PROMO = re.compile(r"^\s*((?i:related( stories| articles| coverage)?|read more|read next|also read|more from \w+|see also)"
+                   r"|WATCH|LISTEN|RECOMMENDED|DON'T MISS|SIGN UP)\s*[:|]\s*\S")   # in-text links to other articles;
+                                                    # the ambiguous labels count only in capitals ("WATCH: ...")
 BLOCKED = re.compile(r"just a moment|enable javascript|verify you are (a )?human|access denied|"
                      r"are you a robot|captcha|subscribe to (continue|read)", re.I)
 
@@ -1310,7 +1312,7 @@ MODEL_SHA = {"kokoro-v1.0.onnx": "beb0d1848dee9a49da392cc3df26958d46cfa35d321edf
 
 def is_our_bind(b):
     """Lua binds show up with a number as their command, so Read to Me's keys are known by their descriptions."""
-    return bool(re.search(r"read(ing)? aloud|read-to-me", f"{b.get('description', '')} {b.get('arg', '')}", re.I))
+    return bool(re.search(r"\bread(ing)? to me\b|read-to-me", f"{b.get('description', '')} {b.get('arg', '')}", re.I))
 
 
 def doctor(cfg):
