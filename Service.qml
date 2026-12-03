@@ -2,9 +2,10 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 
-// Read to Me's background half. While the plugin is enabled it runs one `wl-paste --primary --watch`, which
-// notes when and in which window text was last highlighted (bin/read-to-me-mark), so Super+R reads a fresh
-// highlight and ignores a stale one. Speech itself runs outside the shell, started by Super+R.
+// Read to Me's background half. While the plugin is enabled it runs two watchers, `wl-paste --primary --watch`
+// and `wl-paste --watch`, which note when and in which window text was last highlighted or copied
+// (bin/read-to-me-mark), so Super+R reads a fresh highlight or copy and ignores a stale one. The copy watcher is
+// for terminal apps that own the mouse (Claude Code, Herdr, tmux): their highlights go to the clipboard. Speech itself runs outside the shell, started by Super+R.
 Item {
   id: root
 
@@ -39,6 +40,30 @@ Item {
     id: restart
     interval: 3000
     onTriggered: watcher.running = true
+  }
+
+  Process {
+    id: copyWatcher
+    command: ["wl-paste", "--watch", root.pluginDir + "bin/read-to-me-mark", "copy"]
+    running: true
+    // Same restart rule as the highlight watcher above.
+    onStarted: root.copyStartedAt = Date.now()
+    onExited: {
+      root.copyFailures = (Date.now() - root.copyStartedAt < 10000) ? root.copyFailures + 1 : 0
+      if (root.copyFailures < 10) {
+        copyRestart.interval = Math.min(60000, 3000 * Math.pow(2, root.copyFailures))
+        copyRestart.start()
+      }
+    }
+  }
+
+  property real copyStartedAt: 0
+  property int copyFailures: 0
+
+  Timer {
+    id: copyRestart
+    interval: 3000
+    onTriggered: copyWatcher.running = true
   }
 
   // Once per shell start: if setup hasn't run yet (1), or an update changed the packages it installs (2),

@@ -115,3 +115,83 @@ def test_one_stray_letter_is_not_a_highlight(ra, desk):
     d.primary = b"it"
     ra.write_json(ra.SELFILE, {"time": ra.time.time() + 1, "address": "0x1"})
     assert ra.context_source(ra.load_config()) == [("text", "it")]
+
+
+def mark_copy(ra, win, age=1.0):
+    """What the clipboard watcher (bin/read-to-me-mark copy) writes when something is copied."""
+    ra.write_json(ra.COPYFILE, {"time": ra.time.time() - age, "address": win["address"]})
+
+
+@pytest.mark.parametrize("win", NO_KEYS[:2], ids=["terminal", "editor"])
+def test_fresh_copy_in_this_window_reads_on_first_press(ra, desk, win):
+    # Terminal apps that own the mouse (Claude Code, Herdr, tmux) copy a highlight to the clipboard,
+    # never to the primary selection: that copy counts as the highlight.
+    d = desk(window=win)
+    d.clip = {"text/plain;charset=utf-8": b"text the app copied"}
+    mark_copy(ra, win)
+    cfg = ra.load_config()
+    assert ra.context_source(cfg) == [("text", "text the app copied")]
+    assert d.keys == []
+    # once read, the same copy needs the usual second press again
+    assert ra.context_source(cfg) == []
+    assert "Press Super+R again" in d.notes[-1]
+
+
+def test_copy_in_another_window_still_needs_second_press(ra, desk):
+    d = desk(window=NO_KEYS[0])
+    d.clip = {"text/plain;charset=utf-8": b"copied elsewhere"}
+    mark_copy(ra, NO_KEYS[1])
+    assert ra.context_source(ra.load_config()) == []
+    assert "Press Super+R again" in d.notes[-1]
+
+
+def test_old_copy_still_needs_second_press(ra, desk):
+    d = desk(window=NO_KEYS[0])
+    d.clip = {"text/plain;charset=utf-8": b"copied long ago"}
+    mark_copy(ra, NO_KEYS[0], age=3600)
+    assert ra.context_source(ra.load_config()) == []
+
+
+def test_fresh_copy_of_image_falls_through(ra, desk):
+    d = desk(window=NO_KEYS[0])
+    d.clip = {"image/png": b"\x89PNG..."}
+    mark_copy(ra, NO_KEYS[0])
+    with pytest.raises(ra.Fail, match="nothing that can be read"):   # a screenshot is never "read"
+        ra.context_source(ra.load_config())
+    assert d.keys == []
+
+
+def test_private_copy_is_never_fresh(ra, desk):
+    d = desk(window=NO_KEYS[0])
+    d.clip = {"text/plain;charset=utf-8": b"hunter2", "x-kde-passwordManagerHint": b"secret"}
+    mark_copy(ra, NO_KEYS[0])
+    with pytest.raises(ra.Fail):
+        ra.context_source(ra.load_config())
+
+
+def test_newer_highlight_beats_older_copy(ra, desk):
+    d = desk(window=NO_KEYS[0])
+    d.clip = {"text/plain;charset=utf-8": b"older copy"}
+    mark_copy(ra, NO_KEYS[0], age=30)
+    d.primary = b"newer highlight"
+    ra.write_json(ra.SELFILE, {"time": ra.time.time() - 1, "address": NO_KEYS[0]["address"]})
+    assert ra.context_source(ra.load_config()) == [("text", "newer highlight")]
+
+
+def test_newer_copy_beats_older_highlight(ra, desk):
+    d = desk(window=NO_KEYS[0])
+    d.primary = b"older highlight"
+    ra.write_json(ra.SELFILE, {"time": ra.time.time() - 30, "address": NO_KEYS[0]["address"]})
+    d.clip = {"text/plain;charset=utf-8": b"newer copy"}
+    mark_copy(ra, NO_KEYS[0], age=1)
+    assert ra.context_source(ra.load_config()) == [("text", "newer copy")]
+
+
+def test_own_browser_copy_is_not_read_twice(ra, desk):
+    # Read to Me's Ctrl+C in a browser lands on the clipboard; the watcher notes it like any copy.
+    d = desk(window=BROWSER, selected=b"just this paragraph")
+    cfg = ra.load_config()
+    assert ra.context_source(cfg) == [("text", "just this paragraph")]
+    mark_copy(ra, BROWSER, age=0)
+    d.selected = b""
+    assert ra.context_source(cfg) != [("text", "just this paragraph")]

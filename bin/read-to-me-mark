@@ -1,12 +1,18 @@
 #!/bin/sh
-# Called by `wl-paste --primary --watch` (Service.qml) for every new highlight: note when, and in which window,
-# so Super+R ignores stale highlights. Small and Python-free because it runs on every selection change.
+# Called by `wl-paste --primary --watch` (Service.qml) for every new highlight, and with "copy" by `wl-paste --watch`
+# for every new copy: note when, and in which window, so Super+R reads a fresh highlight or copy and ignores stale
+# ones. Small and Python-free because it runs on every selection change.
 cat >/dev/null                                   # the highlighted text itself is never stored
 RUN="${XDG_RUNTIME_DIR:-$HOME/.cache/read-to-me/run}/read-to-me"
 umask 077
 mkdir -p "$RUN"
+FILE=selection.json
+[ "$1" = copy ] && FILE=copied.json
 # A password manager's selection (wl-paste reports it as sensitive) never counts as a fresh highlight.
-if [ "$CLIPBOARD_STATE" = "sensitive" ]; then rm -f "$RUN/selection.json"; exit 0; fi
+# Read to Me puts the old clipboard back marked sensitive too, so that never counts as a fresh copy.
+if [ "$CLIPBOARD_STATE" = "sensitive" ] || [ "$CLIPBOARD_STATE" = "nil" ] || [ "$CLIPBOARD_STATE" = "clear" ]; then
+  rm -f "$RUN/$FILE"; exit 0
+fi
 addr=$(hyprctl activewindow -j 2>/dev/null | sed -n 's/^ *"address": *"\(0x[0-9a-fA-F]*\)".*/\1/p' | head -n1)
-printf '{"time": %s, "address": "%s"}\n' "$(date +%s.%N)" "$addr" > "$RUN/.selection.$$" &&
-  mv -f "$RUN/.selection.$$" "$RUN/selection.json"
+printf '{"time": %s, "address": "%s"}\n' "$(date +%s.%N)" "$addr" > "$RUN/.$FILE.$$" &&
+  mv -f "$RUN/.$FILE.$$" "$RUN/$FILE"

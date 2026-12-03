@@ -27,6 +27,7 @@ RUN = (Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR")
 STATE = Path((os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")) / "read-to-me"
 CONFIG = Path((os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")) / "read-to-me" / "config.toml"
 PIDFILE, SOCK, SESSION, SELFILE = RUN / "pid", RUN / "mpv.sock", RUN / "session.json", RUN / "selection.json"
+COPYFILE = RUN / "copied.json"                          # when, and in which window, text was last copied
 CONSUMED = RUN / "selection-consumed"                    # highlights marked before this time were already read
 ARMED = RUN / "armed.json"                               # first Super+R that would read the clipboard: {time, sig}
 FINISHED = RUN / "finished"                              # when the last reading ended on its own
@@ -404,6 +405,16 @@ def classify_arg(s):
     return ("file", str(as_file(s))) if as_file(s) else ("text", s)
 
 
+def looks_like_text(p):
+    """Plain text, in UTF-8 or close to it: no NUL bytes, and nearly all of the first 64 KB decodes."""
+    with open(p, "rb") as f:
+        head = f.read(65536)
+    if b"\0" in head:
+        return False
+    bad = head.decode("utf-8", errors="replace").count("\ufffd")
+    return bad <= max(2, len(head) // 100)              # a few stray bytes are fine; a binary file isn't
+
+
 def load_source(kind, src, cfg):
     """(kind, value) -> (title, blocks, key). kind is "url", "file" or "text"."""
     if kind == "url":
@@ -421,6 +432,8 @@ def load_source(kind, src, cfg):
         else:
             if p.stat().st_size > MAX_TEXT_FILE:
                 raise Fail(f"{p.name} is too large to read aloud.")
+            if not looks_like_text(p):
+                raise Fail(f"{p.name} isn't text Read to Me can read (images, audio and other binary files aren't).")
             text = p.read_text(errors="ignore")
             title, blocks = p.stem, (from_markdown(text) if ext in (".md", ".markdown") else text_blocks(text))
         return title, blocks, str(p.resolve())
@@ -748,6 +761,37 @@ def fresh_selection(cfg, win):
     return sel
 
 
+def consumed(sources):
+    """Mark everything highlighted or copied up to now as read, so the next Super+R pauses instead of reading it
+    again. A second's slack covers the clipboard watcher noting Read to Me's own copy a moment late."""
+    CONSUMED.write_text(str(time.time() + 1))
+    return sources
+
+
+def fresh_copy(cfg, win, after=0.0):
+    """Text copied in this window since the last read, within selection_max_age: apps that own the mouse in a
+    terminal (Claude Code, Herdr, tmux) copy a highlight to the clipboard instead of the primary selection, so
+    that copy counts as the highlight. (sources, when) or None. The watcher drops the mark for private copies
+    and for clipboards Read to Me put back (both are marked sensitive)."""
+    try:
+        meta = json.loads(COPYFILE.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    t = meta.get("time", 0)
+    if t <= max(consumed_time(), after) or time.time() - t > cfg["selection_max_age"]:
+        return None
+    if meta.get("address") and win.get("address") and meta["address"] != win["address"]:
+        return None
+    types = clip_types()
+    if not types or is_private(types) or not has_text(types):
+        return None
+    try:
+        sources, _ = clipboard_sources()
+    except Fail:
+        return None
+    return sources, t
+
+
 def mark_selection():
     sys.stdin.read() if not sys.stdin.isatty() else None
     if os.environ.get("CLIPBOARD_STATE") == "sensitive" or PRIVATE_HINT in clip_types(primary=True):
@@ -784,31 +828,39 @@ def context_source(cfg):
     except BlockingIOError:
         return []                                      # a press a moment ago is still working
     win = active_window()
-    sel = fresh_selection(cfg, win)
+    copied = fresh_copy(cfg, win)
+    try:
+        highlighted_at = json.loads(SELFILE.read_text()).get("time", 0)
+    except (FileNotFoundError, json.JSONDecodeError):
+        highlighted_at = 0
+    sel = "" if copied and copied[1] > highlighted_at else fresh_selection(cfg, win)   # the newer one wins
     if sel:
         CONSUMED.write_text(str(time.time()))
         return [text_or_url(sel)]
+    if copied:
+        CONSUMED.write_text(str(time.time()))
+        return copied[0]
     if is_playing():
         return None
     if just_finished():
         notify("Finished reading."); return []
     if armed_for_clipboard():
-        return clipboard_sources()[0]
+        return consumed(clipboard_sources()[0])
     wait_for_release()
     try:
         if keys_allowed(win):
             if is_file_manager(win):
                 files = uri_files(grab_via_clipboard(win, [("CTRL", "C", 0.15)], mime="text/uri-list"))
                 if files:
-                    return [("file", f) for f in files]
+                    return consumed([("file", f) for f in files])
             # copy what is highlighted in the page (works where the primary selection doesn't, e.g. iframes)
             copied = grab_via_clipboard(win, [("CTRL", "C", 0.15)])
             if copied:
-                return [text_or_url(copied)]
+                return consumed([text_or_url(copied)])
             if is_browser(win):
                 url = grab_via_clipboard(win, [("CTRL", "L", 0.12), ("CTRL", "C", 0.12), ("", "Escape", 0.05)])
                 if URL.match(url):
-                    return [("url", url)]
+                    return consumed([("url", url)])
     except FocusChanged:
         notify("The window changed while Read to Me was looking at it. Press Super+R again."); return []
     except KeysUnsupported:                            # this Hyprland can't send keys: highlights still work
@@ -1376,6 +1428,9 @@ def doctor(cfg):
                "--mark-selection" in sh("pgrep", "-af", "wl-paste --primary --watch")
     check("highlight watcher running", watching, "" if watching else "enable the plugin: omarchy plugin enable "
           "io.github.emostomper.read-to-me")
+    copying = "read-to-me-mark copy" in sh("pgrep", "-af", "wl-paste --watch")
+    check("copy watcher running", copying, "" if copying else "restart the shell (omarchy-restart-shell) or "
+          "re-enable the plugin")
     try:
         binds = json.loads(sh("hyprctl", "binds", "-j") or "[]")
     except json.JSONDecodeError:

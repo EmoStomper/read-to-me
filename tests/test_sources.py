@@ -123,3 +123,24 @@ def test_web_terminals_get_no_keys(ra):
     for t in ("AWS CloudShell - Chromium", "GitHub Codespaces", "Untitled.ipynb - Colab", "Portainer"):
         assert ra.WEB_CONSOLES.search(t)
     assert not ra.WEB_CONSOLES.search("Windows Terminal - Wikipedia")
+
+
+def test_image_file_refused_not_read_as_text(ra, tmp_path):
+    png = tmp_path / "screenshot-2026-12-02_19-22-26-foot.png"
+    png.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + bytes(range(256)) * 40)
+    with pytest.raises(ra.Fail, match="isn't text"):
+        ra.load_source("file", str(png), ra.load_config())
+
+
+def test_binary_file_without_extension_refused(ra, tmp_path):
+    blob = tmp_path / "data"
+    blob.write_bytes(b"ELF\x00\x01\x02" * 100)
+    with pytest.raises(ra.Fail, match="isn't text"):
+        ra.load_source("file", str(blob), ra.load_config())
+
+
+def test_unknown_extension_text_file_still_read(ra, tmp_path):
+    f = tmp_path / "notes.log"
+    f.write_text("Plain words in a log file.")
+    title, blocks, _ = ra.load_source("file", str(f), ra.load_config())
+    assert "Plain words" in str(blocks)
