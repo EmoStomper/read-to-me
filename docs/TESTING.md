@@ -23,7 +23,9 @@ Run by hand on a second user account (or a clean VM) with a stock Omarchy config
 12. Copy files in Nautilus, press Super+R in a browser on an article, go back and paste. The files paste.
 13. Copy a password from a password manager, press Super+R twice in an editor. Nothing is spoken; Super+Ctrl+V history has no new entry; nothing in `$XDG_RUNTIME_DIR/read-to-me/` contains it.
 14. `sleep 300` in a VS Code terminal, a kitty or Alacritty terminal, a ttyd tab and a VM viewer. Super+R in each with nothing selected. All four jobs keep running.
-15. Copy ordinary text, press Super+R once in an editor. A notification, no speech. Press again within 5 s: it reads.
+15. Copy ordinary text in one window, switch to an editor, press Super+R once. A notification, no speech. Press again within 5 s: it reads. Then copy text in the editor itself and press Super+R once: it reads at once.
+15b. Highlight in Claude Code or Herdr in a terminal (they copy on select), press Super+R once: it reads. Press again: it pauses.
+15c. Select a screenshot PNG in Nautilus, Super+R: an "isn't text" message, no speech.
 16. Highlight `~/.bashrc` as text and press Super+R. The words are spoken (or nothing), not the file.
 17. Half-type something in the browser address bar, Super+R. Note what happens to the typed text and document it.
 
