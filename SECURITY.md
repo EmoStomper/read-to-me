@@ -7,7 +7,7 @@ Read to Me handles your clipboard, sends key presses to some windows, and fetche
 What Read to Me promises, and what counts as a bug:
 
 - It never clears your clipboard. It puts back what was there when it copies to look at something, and doesn't copy at all when it couldn't put the clipboard back exactly.
-- It never reads or replaces another app's copy. If something else copies while Super+R is copying, or the clipboard is too large to hold, the newer clipboard is left as it is.
+- It doesn't read or replace another app's copy when it can tell: a copy marked private, one made after focus moved, one that changes again while it is read, one that isn't what was expected (a link from the address bar, files from a file manager), or one too large or too slow to read is left as it is, unread. Wayland doesn't say which app made a copy, so an unmarked copy by another app in the same second, in the same window, that looks like the expected copy can't be told apart.
 - It sends key presses (Ctrl+C, Ctrl+L, Escape) only to browsers and file managers, after checking the focused window. Web terminals in a browser tab are recognised by their title only, so this part is best-effort.
 - It doesn't read a clipboard marked as private by a password manager, and doesn't read the clipboard on a single press.
 - Highlighted or copied text is never opened as a file.

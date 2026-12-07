@@ -179,7 +179,10 @@ def download(url, part, size, deadline):
         raise
     if p.returncode:
         part.unlink(missing_ok=True)
-        raise subprocess.CalledProcessError(p.returncode, "curl")
+        if p.returncode in (28, 63):                     # curl's own time and size limits
+            sys.exit(f"The download of {part.stem} {'took too long' if p.returncode == 28 else 'was larger than expected'}"
+                     ", so it was stopped and deleted. Try again later.")
+        raise subprocess.CalledProcessError(p.returncode, ["curl", url])
 
 
 def ours(link):

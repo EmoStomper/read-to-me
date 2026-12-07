@@ -450,6 +450,10 @@ class TooBig(Exception):
     """A desktop tool answered with more than the byte cap; it was stopped and its output thrown away."""
 
 
+class NoAnswer(Exception):
+    """A desktop tool didn't answer in time (only raised where asked for with strict=True)."""
+
+
 def run_capped(cmd, timeout=5, cap=MAX_CLIP):
     """(returncode, stdout bytes, stderr bytes), or None if the tool didn't finish in time. Output is read as it
     arrives, so neither a huge answer nor a slow one is ever held whole: past `cap` bytes the tool is killed
@@ -492,7 +496,7 @@ def sh(*cmd, timeout=5, cap=MAX_CLIP):
     """Run a desktop tool; a tool that hangs (an unresponsive clipboard owner) counts as no answer. TooBig when
     it answers with more than `cap` bytes."""
     r = run_capped(cmd, timeout, cap)
-    return r[1].decode("utf-8", "replace") if r else ""
+    return r[1].decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n") if r else ""
 
 
 def sh_status(*cmd, timeout=5):
@@ -501,8 +505,11 @@ def sh_status(*cmd, timeout=5):
     return (r[0], r[1].decode("utf-8", "replace"), r[2].decode("utf-8", "replace")) if r else None
 
 
-def sh_bytes(*cmd, timeout=5, cap=MAX_CLIP):
+def sh_bytes(*cmd, timeout=5, cap=MAX_CLIP, strict=False):
+    """stdout bytes; b"" if the tool didn't answer in time, or NoAnswer with strict=True."""
     r = run_capped(cmd, timeout, cap)
+    if r is None and strict:
+        raise NoAnswer
     return r[1] if r else b""
 
 
@@ -592,9 +599,10 @@ def clip_signature(types=None):
     types = clip_types() if types is None else types
     readable = has_text(types) and PRIVATE_HINT not in types
     try:
-        digest = hashlib.sha256(sh_bytes("wl-paste", "--no-newline", "--type", "text")).hexdigest() if readable else ""
-    except TooBig:
-        digest = "too-big"                               # never equal to a copy that was read and checked
+        digest = hashlib.sha256(sh_bytes("wl-paste", "--no-newline", "--type", "text", strict=True)).hexdigest() \
+            if readable else ""
+    except (TooBig, NoAnswer):
+        digest = "unreadable-" + os.urandom(8).hex()     # equal to nothing, not even itself: never "ours"
     return [sorted(types), digest]
 
 
@@ -604,7 +612,7 @@ def image_digest(types):
         return hashlib.sha256(sh_bytes("wl-paste", "--type", images[0], timeout=10, cap=MAX_CLIP_IMAGE)).hexdigest() \
             if images else ""
     except TooBig:
-        return "too-big"
+        return "unreadable-" + os.urandom(8).hex()
 
 
 PRIVATE_HINT = "x-kde-passwordManagerHint"
@@ -702,54 +710,70 @@ def is_private(types):
     return hashlib.sha256(data).hexdigest() != mine.get("sha")
 
 
-def grab_via_clipboard(win, steps, mime=None):
+def grab_via_clipboard(win, steps, mime=None, expect=None):
     """Press keys that copy something, read what they copied, then put the earlier clipboard back.
     The clipboard is never cleared: if nothing new was copied, it is left exactly as it was. If the earlier
     clipboard can't be put back exactly (private, app data, cut files), no keys are sent: ClipboardUnsafe.
     A new clipboard is read, or the earlier one put back, only when the change can be tied to this copy
     (see copy_landed); when it can't, the newer clipboard is left alone, unread. The earlier clipboard goes
-    back only while the clipboard still holds exactly the copy that was checked."""
+    back only while the clipboard still holds exactly the copy that was checked. `expect(text)` says what
+    this copy must look like (a link for the address bar); anything else is not ours.
+    Wayland doesn't say which app put something on the clipboard, so a copy by another app that isn't marked
+    private, lands within that second, in the same focused window, and looks like what was expected can't be
+    told apart from ours. SECURITY.md says so."""
     types = clip_types(strict=True)
     saved = clip_save(types)
     before = clip_signature(types)
-    image_only = saved is not None and saved[0].startswith("image/")
+    image_before = hashlib.sha256(saved[1]).hexdigest() if saved and saved[0].startswith("image/") else None
     sent, sig, got = False, None, b""
     try:
         for mods, key, delay in steps:
+            send_shortcut(mods, key, win)                # raises before pressing anything when it can't
             sent = True
-            send_shortcut(mods, key, win); time.sleep(delay)
-        sig = copy_landed(win, before, types, image_only, wait=1.0)   # a busy browser can take a moment
+            time.sleep(delay)
+        sig = copy_landed(win, before, image_before, wait=1.0)   # a busy browser can take a moment
         if sig:
-            got, sig = read_copy(mime, sig)
+            got, sig = read_copy(mime, sig, expect)
     except BaseException:
         if sent and sig is None:
             try:
-                sig = copy_landed(win, before, types, image_only, wait=0)
+                sig = copy_landed(win, before, image_before, wait=0)
+                if sig:
+                    sig = read_copy(mime, sig, expect)[1]
             except Exception:
                 sig = None                               # can't tell what happened: leave the clipboard alone
         raise
     finally:
         if sig and clip_signature() == sig:
             clip_restore(saved)
+        if sent:                                         # whatever this press copied, ours or not, counts as seen:
+            try:                                         # the next Super+R never reads it without asking
+                CONSUMED.write_text(str(time.time() + 1))
+            except OSError:
+                pass
     return got.decode("utf-8", "ignore").strip()
 
 
-def copy_landed(win, before, types, image_only, wait):
+def copy_landed(win, before, image_before, wait):
     """The clipboard's signature once the keys' copy has landed, or None: nothing was copied, or the change
     can't be tied to this copy. It counts as ours only when the new clipboard isn't marked private (a password
     manager copying at the same moment), the window we pressed keys in still has focus, and the clipboard
     held still for a moment (a second change means someone else is copying too)."""
     deadline = time.time() + wait
     while True:
-        now = clip_types()
+        now = clip_types(strict=True)
+        if now is None:
+            return None                                  # the clipboard didn't answer: can't tie anything to us
         sig = clip_signature(now)
         if sig != before:
             break
         if time.time() >= deadline:
             time.sleep(0.3)                              # one last look for a late copy
-            now = clip_types()
+            now = clip_types(strict=True)
+            if now is None:
+                return None
             sig = clip_signature(now)
-            if sig == before and not (image_only and image_digest(now) != image_digest(types)):
+            if sig == before and not (image_before and image_digest(now) != image_before):
                 return None
             break
         time.sleep(0.05)
@@ -761,20 +785,24 @@ def copy_landed(win, before, types, image_only, wait):
     return sig if clip_signature() == sig else None
 
 
-def read_copy(mime, sig):
+def read_copy(mime, sig, expect=None):
     """(bytes, signature) of the copy that copy_landed tied to us, checked again after reading so a change in
-    between is never read. Too large, or changed while reading: (b"", None), and the clipboard is left alone."""
-    now = clip_types()
-    try:
-        if mime is None and has_text(now):
-            got = sh_bytes("wl-paste", "--no-newline", "--type", "text")
-        elif mime in now:
-            got = sh_bytes("wl-paste", "--no-newline", "--type", mime)
-        else:
-            got = b""
-    except TooBig:
+    between is never read. Not the kind of copy asked for (no file list from a file manager, no link from the
+    address bar), too large, unanswered, or changed while reading: (b"", None), and the clipboard is left
+    alone."""
+    now = clip_types(strict=True)
+    if now is None or (PRIVATE_HINT in now and is_private(now)):
         return b"", None
-    if clip_signature() != sig or (PRIVATE_HINT in now and is_private(now)):
+    if (mime is not None and mime not in now) or (mime is None and not has_text(now)):
+        return b"", None
+    try:
+        got = sh_bytes("wl-paste", "--no-newline", "--type", mime or "text", strict=True)
+    except (TooBig, NoAnswer):
+        return b"", None
+    if expect and not expect(got.decode("utf-8", "ignore").strip()):
+        return b"", None
+    after = clip_types(strict=True)
+    if after is None or clip_signature(after) != sig or (PRIVATE_HINT in after and is_private(after)):
         return b"", None
     return got, sig
 
@@ -799,6 +827,9 @@ def clipboard_sources():
         text = sh("wl-paste", "--no-newline").strip() if has_text(types) else ""
     except TooBig:
         raise Fail("The clipboard is too large to read aloud.") from None
+    after = clip_types()
+    if after != types or is_private(after):              # it changed while reading: never read the newer one
+        raise Fail("The clipboard changed while Read to Me was looking at it. Press Super+R again.")
     if not text:
         raise Fail("The clipboard has nothing that can be read aloud.")
     kind, value = text_or_url(text)
@@ -838,6 +869,8 @@ def fresh_selection(cfg, win):
             sel = sh("wl-paste", "--primary", "--no-newline").strip()
         except TooBig:
             return ""                                    # far too large to be a highlight worth reading
+        if PRIVATE_HINT in clip_types(primary=True):     # became private while reading
+            return ""
         if sel and sel != "Nothing is copied":
             break
         sel = ""; time.sleep(0.08)
@@ -895,7 +928,9 @@ def fresh_copy(cfg, win, after=0.0):
 
 
 def mark_selection():
-    sys.stdin.read() if not sys.stdin.isatty() else None
+    if not sys.stdin.isatty():                           # a legacy watcher pipes the selection: drain, never hold
+        while os.read(0, 65536):
+            pass
     if os.environ.get("CLIPBOARD_STATE") == "sensitive" or PRIVATE_HINT in clip_types(primary=True):
         SELFILE.unlink(missing_ok=True)                  # a private selection never counts as a fresh highlight
         return
@@ -960,7 +995,8 @@ def context_source(cfg):
             if copied:
                 return consumed([text_or_url(copied)])
             if is_browser(win):
-                url = grab_via_clipboard(win, [("CTRL", "L", 0.12), ("CTRL", "C", 0.12), ("", "Escape", 0.05)])
+                url = grab_via_clipboard(win, [("CTRL", "L", 0.12), ("CTRL", "C", 0.12), ("", "Escape", 0.05)],
+                                         expect=lambda t: bool(URL.match(t)))
                 if URL.match(url):
                     return consumed([("url", url)])
     except FocusChanged:
@@ -1661,6 +1697,8 @@ def main():
         elif a.clipboard:
             sources = clipboard_sources()[0]
         elif a.selection:
+            if PRIVATE_HINT in clip_types(primary=True):
+                raise Fail("The highlighted text is marked private (a password manager), so it won't be read.")
             try:
                 sel = sh("wl-paste", "--primary", "--no-newline")
             except TooBig:

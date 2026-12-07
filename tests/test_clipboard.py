@@ -28,7 +28,7 @@ def test_restore_happens_even_when_reading_fails(ra, desk, monkeypatch):
     d = desk(selected=b"words")
     d.clip = {"text/plain;charset=utf-8": b"old"}
     real, failed = d.sh_bytes, []
-    def boom(*cmd, timeout=None, cap=None):
+    def boom(*cmd, **kw):
         if d.copies and "text" in cmd and d.text() == b"words" and not failed:
             failed.append(1)                             # dies once; the copy can still be tied to us after
             raise RuntimeError("reader died")
@@ -266,8 +266,8 @@ def test_clipboard_replaced_before_restore_is_not_overwritten(ra, desk, monkeypa
     d = desk(window=BROWSER, selected=b"words")
     d.clip = {"text/plain;charset=utf-8": b"old"}
     real = ra.read_copy
-    def read_copy(mime, sig):
-        out = real(mime, sig)
+    def read_copy(*a):
+        out = real(*a)
         d.clip = {"text/plain;charset=utf-8": b"copied just now"}
         return out
     monkeypatch.setattr(ra, "read_copy", read_copy)
@@ -313,3 +313,57 @@ def test_huge_copy_is_not_read_and_clipboard_left_alone(ra, desk, monkeypatch):
     monkeypatch.setattr(ra, "sh_bytes", sh_bytes)
     assert ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)]) == ""
     assert d.text() == b"words"
+
+
+# ---- review of 1.0.2
+
+def test_address_bar_grab_ignores_a_copy_that_is_not_a_link(ra, desk, monkeypatch):
+    d = desk(window=BROWSER, selected=b"")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    monkeypatch.setattr(ra, "sh", copy_instead(d, {"text/plain;charset=utf-8": b"s3cret token"}))
+    got = ra.grab_via_clipboard(BROWSER, [("CTRL", "L", 0), ("CTRL", "C", 0)], expect=lambda t: bool(ra.URL.match(t)))
+    assert got == "" and d.text() == b"s3cret token"
+
+
+def test_file_manager_grab_ignores_a_copy_without_files(ra, desk, monkeypatch):
+    fm = {"address": "0x7", "class": "org.gnome.Nautilus", "tags": [], "title": "Files"}
+    d = desk(window=fm, selected=b"not files")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    assert ra.grab_via_clipboard(fm, [("CTRL", "C", 0)], mime="text/uri-list") == ""
+    assert d.text() == b"not files"
+
+
+def test_no_restore_when_no_key_was_sent(ra, desk, monkeypatch):
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    def unsupported(mods, key, win):
+        d.clip = {"text/plain;charset=utf-8": b"another app"}
+        raise ra.KeysUnsupported
+    monkeypatch.setattr(ra, "send_shortcut", unsupported)
+    import pytest
+    with pytest.raises(ra.KeysUnsupported):
+        ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)])
+    assert d.text() == b"another app"
+
+
+def test_copy_whose_owner_does_not_answer_is_left_alone(ra, desk, monkeypatch):
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    real = d.sh_bytes
+    def hung(*cmd, strict=False, **kw):
+        if d.copies:
+            if strict:
+                raise ra.NoAnswer
+            return b""
+        return real(*cmd)
+    monkeypatch.setattr(ra, "sh_bytes", hung)
+    assert ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)]) == ""
+    assert d.text() == b"words"
+
+
+def test_a_press_that_copied_marks_the_copy_as_seen(ra, desk):
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    d.focus_after_first_key = EDITOR
+    ra.grab_via_clipboard(BROWSER, [("CTRL", "C", 0)])
+    assert ra.consumed_time() > ra.time.time()

@@ -343,3 +343,9 @@ def test_failed_download_leaves_no_partial_file(setup, tmp_path, monkeypatch):
     with pytest.raises(subprocess.CalledProcessError):
         setup.download("https://example.invalid/m", part, 100, setup.time.monotonic() + 30)
     assert not part.exists()
+
+
+def test_curl_size_limit_gets_a_plain_message(setup, tmp_path, monkeypatch):
+    fake_curl(tmp_path, monkeypatch, 'exit 63\n')
+    with pytest.raises(SystemExit, match="larger than expected"):
+        setup.download("https://example.invalid/m", tmp_path / "m.part", 100, setup.time.monotonic() + 30)
