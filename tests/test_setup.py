@@ -301,3 +301,45 @@ def test_old_leftovers_removed_only_when_unused(setup, monkeypatch):
     setup.old_leftovers()
     assert not (setup.BIN / "read-aloud").is_symlink() and not (setup.APPS / "read-aloud.desktop").exists()
     assert (setup.BIN / "mine").is_symlink() and (setup.OLD_APP / "models").is_dir()   # --yes keeps the engine
+
+
+# ---- GHSA-grvj-rg7w-r4fv: model downloads have per-file byte limits and a deadline
+
+def fake_curl(tmp_path, monkeypatch, body):
+    bindir = tmp_path / "fakebin"; bindir.mkdir()
+    curl = bindir / "curl"
+    curl.write_text("#!/bin/sh\nwhile [ \"$1\" != -o ]; do shift; done\n" + body)
+    curl.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}:/usr/bin:/bin")
+
+
+def test_oversized_download_is_stopped_and_deleted(setup, tmp_path, monkeypatch):
+    fake_curl(tmp_path, monkeypatch, 'head -c 5000 /dev/zero > "$2"; sleep 5\n')
+    part = tmp_path / "m.part"
+    with pytest.raises(SystemExit, match="larger than expected"):
+        setup.download("https://example.invalid/m", part, 100, setup.time.monotonic() + 30)
+    assert not part.exists()
+
+
+def test_slow_download_is_stopped_at_the_deadline(setup, tmp_path, monkeypatch):
+    fake_curl(tmp_path, monkeypatch, 'printf x > "$2"; sleep 30\n')
+    part = tmp_path / "m.part"
+    with pytest.raises(SystemExit, match="took too long"):
+        setup.download("https://example.invalid/m", part, 100, setup.time.monotonic() + 1.5)
+    assert not part.exists()
+
+
+def test_download_within_limits_is_kept(setup, tmp_path, monkeypatch):
+    fake_curl(tmp_path, monkeypatch, 'printf hello > "$2"\n')
+    part = tmp_path / "m.part"
+    setup.download("https://example.invalid/m", part, 100, setup.time.monotonic() + 30)
+    assert part.read_bytes() == b"hello"
+
+
+def test_failed_download_leaves_no_partial_file(setup, tmp_path, monkeypatch):
+    import subprocess
+    fake_curl(tmp_path, monkeypatch, 'printf half > "$2"; exit 22\n')
+    part = tmp_path / "m.part"
+    with pytest.raises(subprocess.CalledProcessError):
+        setup.download("https://example.invalid/m", part, 100, setup.time.monotonic() + 30)
+    assert not part.exists()

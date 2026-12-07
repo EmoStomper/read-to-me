@@ -29,8 +29,9 @@ HYPR = CONFIG_DIR / "hypr"
 BINDINGS = HYPR / "bindings.lua"
 MENU_EXT = CONFIG_DIR / "omarchy/extensions/omarchy-menu.jsonc"
 MODELS_URL = "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.1"
-MODELS = {"kokoro-v1.0.onnx": "beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a",
-          "voices-v1.0.bin": "bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d"}
+MODELS = {"kokoro-v1.0.onnx": ("beb0d1848dee9a49da392cc3df26958d46cfa35d321edf434f52949153f0df3a", 325505369),
+          "voices-v1.0.bin": ("bca610b8308e8d99f32e6fe4197e7ec01679264efed0cac9140fe9c29f1fbf7d", 28214398)}
+MODELS_DEADLINE = 45 * 60                                # seconds for all voice downloads together
 LAUNCHERS = ("read-to-me", "read-to-me-gui", "read-to-me-setup")
 MARK = "-- Read to Me keys (managed by read-to-me-setup)"
 KEYS = ("SUPER + R", "SUPER + SHIFT + R", "SUPER + ALT + R")
@@ -133,7 +134,8 @@ def sha256(path):
 def models():
     say("Voice model (Kokoro v1.0, about 330 MB, checksum-verified)")
     (APP / "models").mkdir(parents=True, exist_ok=True)
-    for name, digest in MODELS.items():
+    deadline = time.monotonic() + MODELS_DEADLINE
+    for name, (digest, size) in MODELS.items():
         dest = APP / "models" / name
         if dest.exists() and sha256(dest) == digest:
             continue
@@ -144,12 +146,40 @@ def models():
                 print(f"    {name}: copied from the older Read Aloud install")
                 continue
         part = dest.with_suffix(dest.suffix + ".part")
-        subprocess.run(["curl", "-fL", "--proto", "=https", "--proto-redir", "=https", "--progress-bar", "-o", str(part), f"{MODELS_URL}/{name}"],
-                       check=True)
-        if sha256(part) != digest:
+        download(f"{MODELS_URL}/{name}", part, size, deadline)
+        if part.stat().st_size != size or sha256(part) != digest:
             part.unlink()
             sys.exit(f"The download of {name} didn't match its checksum, so it was deleted. Try again later.")
         os.replace(part, dest)
+
+
+def download(url, part, size, deadline):
+    """Fetch url into part, never more than `size` bytes and never past `deadline` (time.monotonic()). The
+    file on disk is watched while curl writes it, so an oversized answer is stopped even where curl can't
+    know the size in advance. On any failure the partial file is deleted."""
+    part.unlink(missing_ok=True)
+    left = int(deadline - time.monotonic())
+    if left <= 0:
+        sys.exit("The voice download took too long and was stopped. Try again later.")
+    p = subprocess.Popen(["curl", "-fL", "--proto", "=https", "--proto-redir", "=https", "--progress-bar",
+                          "--max-filesize", str(size), "--max-time", str(left),
+                          "--speed-limit", "1024", "--speed-time", "60", "-o", str(part), url])
+    try:
+        while p.poll() is None:
+            over = part.exists() and part.stat().st_size > size
+            if over or time.monotonic() > deadline:
+                p.kill(); p.wait(); part.unlink(missing_ok=True)
+                sys.exit(f"The download of {part.stem} {'was larger than expected' if over else 'took too long'}, "
+                         "so it was stopped and deleted. Try again later.")
+            time.sleep(0.2)
+    except BaseException:
+        if p.poll() is None:
+            p.kill(); p.wait()
+        part.unlink(missing_ok=True)
+        raise
+    if p.returncode:
+        part.unlink(missing_ok=True)
+        raise subprocess.CalledProcessError(p.returncode, "curl")
 
 
 def ours(link):

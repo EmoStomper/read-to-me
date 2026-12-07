@@ -2,6 +2,13 @@
 
 The version lives in `manifest.json`. Each release is a git tag `vX.Y.Z` on the commit the marketplace verified.
 
+## 1.0.2 (2026-12-07)
+
+Security fixes from the marketplace review (two private reports, both medium).
+
+- **Another app's copy is never read or replaced.** When Super+R copies to look at something, it used to treat the first clipboard change as its own copy, then put the earlier clipboard back. If another app copied at that same moment (a password manager, for example), its copy could be read aloud or overwritten. Now a change counts as Read to Me's copy only when the new clipboard isn't marked private, the window it pressed keys in still has focus, and the clipboard holds still while it is read. The earlier clipboard goes back only while the clipboard still holds exactly that copy. When it can't tell whose copy it is, the newer clipboard is left alone and nothing is read.
+- **Hard size limits on clipboard reads and voice downloads.** Clipboard and highlight reads stop at 20 MB (64 MB for an image Read to Me holds to put back) instead of loading whatever the owning app sends; a clipboard over the limit is left untouched and gets a "too large" message. Setup's voice downloads stop at each file's exact expected size, and within 45 minutes in total (or after a minute at under 1 KB/s), before the checksum check; a stopped download is deleted.
+
 ## 1.0.1 (2026-12-03)
 
 - **A fresh copy reads on the first Super+R.** Terminal apps that own the mouse (Claude Code, Herdr, tmux) copy a highlight to the clipboard instead of highlighting, so Super+R used to say "Nothing highlighted" and need a second press. A second watcher now notes when, and in which window, text was copied; a copy in the focused window since the last read counts as the highlight, and the newer of the two wins. Password-manager copies and clipboards Read to Me puts back never count. `--doctor` checks the new watcher.

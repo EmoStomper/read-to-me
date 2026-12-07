@@ -79,7 +79,7 @@ class FakeDesktop:
                 return v
         return b""
 
-    def sh_bytes(self, *cmd, timeout=None):
+    def sh_bytes(self, *cmd, timeout=None, cap=None):
         if cmd[:2] == ("wl-paste", "--type") or (cmd[0] == "wl-paste" and "--type" in cmd):
             mime = cmd[cmd.index("--type") + 1]
             return self.text() if mime == "text" else self.clip.get(mime, b"")

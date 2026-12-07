@@ -27,9 +27,10 @@ def test_copy_restores_a_screenshot(ra, desk):
 def test_restore_happens_even_when_reading_fails(ra, desk, monkeypatch):
     d = desk(selected=b"words")
     d.clip = {"text/plain;charset=utf-8": b"old"}
-    real = d.sh_bytes
-    def boom(*cmd, timeout=None):
-        if d.copies and "text" in cmd and d.text() == b"words":
+    real, failed = d.sh_bytes, []
+    def boom(*cmd, timeout=None, cap=None):
+        if d.copies and "text" in cmd and d.text() == b"words" and not failed:
+            failed.append(1)                             # dies once; the copy can still be tied to us after
             raise RuntimeError("reader died")
         return real(*cmd)
     monkeypatch.setattr(ra, "sh_bytes", boom)
@@ -210,3 +211,105 @@ def test_restored_clipboard_survives_stop(ra, monkeypatch):
     monkeypatch.setattr(ra.subprocess, "run", run)
     ra.clip_restore(("text", b"banana test 123"))
     assert seen.get("start_new_session") is True
+
+
+# ---- GHSA-3r5r-r6rq-5v97: a clipboard change is read or replaced only when it can be tied to our copy
+
+PASSWORD = {"text/plain;charset=utf-8": b"hunter2", "x-kde-passwordManagerHint": b"secret"}
+
+
+def copy_instead(d, clip):
+    """At the moment our Ctrl+C lands, another app puts `clip` on the clipboard instead."""
+    real = d.sh
+    def sh(*cmd, **kw):
+        out = real(*cmd, **kw)
+        if cmd[0] == "hyprctl" and cmd[1] == "eval" and ('key = "C"' in cmd[2]):
+            d.clip = dict(clip)
+        return out
+    d.sh = sh
+    return sh
+
+
+def test_password_manager_copy_at_the_same_moment_is_neither_read_nor_replaced(ra, desk, monkeypatch):
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    monkeypatch.setattr(ra, "sh", copy_instead(d, PASSWORD))
+    assert ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)]) == ""
+    assert d.clip == PASSWORD
+
+
+def test_copy_after_focus_moved_is_left_alone(ra, desk):
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    d.focus_after_first_key = EDITOR
+    assert ra.grab_via_clipboard(BROWSER, [("CTRL", "C", 0)]) == ""
+    assert d.text() == b"words"                             # can't tell whose copy it is: not overwritten
+
+
+def test_clipboard_that_changes_again_while_reading_is_left_alone(ra, desk, monkeypatch):
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    real, reads = d.sh_bytes, []
+    def sh_bytes(*cmd, **kw):
+        out = real(*cmd)
+        if out == b"words":
+            reads.append(1)
+            if len(reads) == 3:                             # landed, held still, then read: now someone copies
+                d.clip = {"text/plain;charset=utf-8": b"newer copy"}
+        return out
+    monkeypatch.setattr(ra, "sh_bytes", sh_bytes)
+    assert ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)]) == ""
+    assert d.text() == b"newer copy"
+
+
+def test_clipboard_replaced_before_restore_is_not_overwritten(ra, desk, monkeypatch):
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    real = ra.read_copy
+    def read_copy(mime, sig):
+        out = real(mime, sig)
+        d.clip = {"text/plain;charset=utf-8": b"copied just now"}
+        return out
+    monkeypatch.setattr(ra, "read_copy", read_copy)
+    ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)])
+    assert d.text() == b"copied just now"
+
+
+# ---- GHSA-grvj-rg7w-r4fv: clipboard reads have a hard byte limit
+
+def test_run_capped_stops_at_the_cap(ra):
+    import pytest
+    assert ra.run_capped(["head", "-c", "1000", "/dev/zero"], cap=1000)[1] == b"\0" * 1000
+    with pytest.raises(ra.TooBig):
+        ra.run_capped(["head", "-c", "1001", "/dev/zero"], cap=1000)
+    with pytest.raises(ra.TooBig):
+        ra.run_capped(["cat", "/dev/zero"], cap=1 << 20)       # endless output is stopped, not buffered
+    assert ra.run_capped(["sleep", "5"], timeout=0.3) is None
+
+
+def test_huge_clipboard_is_never_copied_over_or_read(ra, desk, monkeypatch):
+    import pytest
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"text/plain;charset=utf-8": b"x"}
+    def too_big(*cmd, **kw):
+        raise ra.TooBig
+    monkeypatch.setattr(ra, "sh_bytes", too_big)
+    with pytest.raises(ra.ClipboardUnsafe):
+        ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)])
+    assert d.keys == [] and d.text() == b"x"
+    monkeypatch.setattr(ra, "sh", too_big)
+    with pytest.raises(ra.Fail, match="too large"):
+        ra.clipboard_sources()
+
+
+def test_huge_copy_is_not_read_and_clipboard_left_alone(ra, desk, monkeypatch):
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    real = d.sh_bytes
+    def sh_bytes(*cmd, **kw):
+        if d.copies and d.text() == b"words":
+            raise ra.TooBig
+        return real(*cmd)
+    monkeypatch.setattr(ra, "sh_bytes", sh_bytes)
+    assert ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)]) == ""
+    assert d.text() == b"words"
