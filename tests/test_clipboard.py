@@ -321,16 +321,18 @@ def test_address_bar_grab_ignores_a_copy_that_is_not_a_link(ra, desk, monkeypatc
     d = desk(window=BROWSER, selected=b"")
     d.clip = {"text/plain;charset=utf-8": b"old"}
     monkeypatch.setattr(ra, "sh", copy_instead(d, {"text/plain;charset=utf-8": b"s3cret token"}))
-    got = ra.grab_via_clipboard(BROWSER, [("CTRL", "L", 0), ("CTRL", "C", 0)], expect=lambda t: bool(ra.URL.match(t)))
+    got = ra.grab_via_clipboard(BROWSER, [("CTRL", "L", 0), ("CTRL", "C", 0)], expect=lambda t: bool(ra.URL.match(t)),
+                                own=ra.ADDRESS.fullmatch)
     assert got == "" and d.text() == b"s3cret token"
 
 
-def test_file_manager_grab_ignores_a_copy_without_files(ra, desk, monkeypatch):
+def test_file_manager_copy_of_plain_text_is_not_read_but_clipboard_comes_back(ra, desk, monkeypatch):
+    """Ctrl+C in a rename field copies text, not files: nothing to read, and the earlier clipboard goes back."""
     fm = {"address": "0x7", "class": "org.gnome.Nautilus", "tags": [], "title": "Files"}
     d = desk(window=fm, selected=b"not files")
     d.clip = {"text/plain;charset=utf-8": b"old"}
     assert ra.grab_via_clipboard(fm, [("CTRL", "C", 0)], mime="text/uri-list") == ""
-    assert d.text() == b"not files"
+    assert d.text() == b"old"
 
 
 def test_no_restore_when_no_key_was_sent(ra, desk, monkeypatch):
@@ -412,3 +414,62 @@ def test_clipboard_that_changes_while_read_is_not_read(ra, desk, monkeypatch):
     monkeypatch.setattr(ra, "sh", sh)
     with pytest.raises(ra.Fail, match="changed"):
         ra.clipboard_sources()
+
+
+
+# ---- /code-review of 1.0.2
+
+def test_address_bar_own_copy_is_only_a_real_browser_address(ra):
+    for mine in ("file:///x", "about:blank", "chrome://settings", "view-source:https://a", "moz-extension://id/p"):
+        assert ra.ADDRESS.fullmatch(mine), mine
+    for theirs in ("api_key:XYZ", "localhost:3000", "Re:foo", "user:pass", "token:abc123"):
+        assert not ra.ADDRESS.fullmatch(theirs), theirs
+
+
+def test_address_bar_grab_leaves_a_token_another_app_copied(ra, desk, monkeypatch):
+    d = desk(window=BROWSER, selected=b"")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    monkeypatch.setattr(ra, "sh", copy_instead(d, {"text/plain;charset=utf-8": b"api_key:XYZ"}))
+    ra.grab_via_clipboard(BROWSER, [("CTRL", "L", 0), ("CTRL", "C", 0)],
+                          expect=lambda t: bool(ra.URL.match(t)), own=ra.ADDRESS.fullmatch)
+    assert d.text() == b"api_key:XYZ"
+
+
+def test_clipboard_swapped_for_same_type_text_while_read_is_not_read(ra, desk, monkeypatch):
+    import pytest
+    d = desk()
+    d.clip = {"text/plain;charset=utf-8": b"first words"}
+    real = d.sh
+    def sh(*cmd, **kw):
+        out = real(*cmd, **kw)
+        if cmd[0] == "wl-paste" and "--list-types" not in cmd:
+            d.clip = {"text/plain;charset=utf-8": b"another app's words"}
+        return out
+    monkeypatch.setattr(ra, "sh", sh)
+    with pytest.raises(ra.Fail, match="changed"):
+        ra.clipboard_sources()
+
+
+def test_unanswered_private_clipboard_keeps_the_highlight_private(ra, desk, monkeypatch):
+    d = desk(window=EDITOR)
+    d.clip = dict(PASSWORD)
+    def hung(*cmd, strict=False, **kw):
+        if strict:
+            raise ra.NoAnswer
+        return b""
+    monkeypatch.setattr(ra, "sh_bytes", hung)
+    assert ra.is_private_copy("hunter2")
+
+
+def test_image_replaced_by_our_image_copy_comes_back(ra, desk, monkeypatch):
+    d = desk(window=BROWSER)
+    d.clip = dict(SHOT)
+    real = d.sh
+    def sh(*cmd, **kw):
+        out = real(*cmd, **kw)
+        if cmd[0] == "hyprctl" and cmd[1] == "eval" and 'key = "C"' in cmd[2]:
+            d.clip = {"image/png": b"\x89PNG another picture"}      # the page's selected image
+        return out
+    monkeypatch.setattr(ra, "sh", sh)
+    assert ra.grab_via_clipboard(BROWSER, [("CTRL", "C", 0)]) == ""
+    assert d.clip["image/png"] == SHOT["image/png"]
