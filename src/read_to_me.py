@@ -528,6 +528,7 @@ WEB_CONSOLES = re.compile(r"ttyd|proxmox|jupyter|cockpit|code-server|novnc|guaca
                           r"web terminal|webssh|cloudshell|codespaces|colab|portainer|gitpod|"
                           r"shell in a box|wetty", re.I)
 KEY_NAME = re.compile(r"[A-Za-z0-9]*")
+ADDRESS = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:\S+")           # what a browser's address bar holds: file:, about:...
 
 
 class FocusChanged(Exception):
@@ -604,15 +605,6 @@ def clip_signature(types=None):
     except (TooBig, NoAnswer):
         digest = "unreadable-" + os.urandom(8).hex()     # equal to nothing, not even itself: never "ours"
     return [sorted(types), digest]
-
-
-def image_digest(types):
-    images = [t for t in types if t.startswith("image/")]
-    try:
-        return hashlib.sha256(sh_bytes("wl-paste", "--type", images[0], timeout=10, cap=MAX_CLIP_IMAGE)).hexdigest() \
-            if images else ""
-    except TooBig:
-        return "unreadable-" + os.urandom(8).hex()
 
 
 PRIVATE_HINT = "x-kde-passwordManagerHint"
@@ -710,36 +702,37 @@ def is_private(types):
     return hashlib.sha256(data).hexdigest() != mine.get("sha")
 
 
-def grab_via_clipboard(win, steps, mime=None, expect=None):
+def grab_via_clipboard(win, steps, mime=None, expect=None, own=None):
     """Press keys that copy something, read what they copied, then put the earlier clipboard back.
     The clipboard is never cleared: if nothing new was copied, it is left exactly as it was. If the earlier
     clipboard can't be put back exactly (private, app data, cut files), no keys are sent: ClipboardUnsafe.
     A new clipboard is read, or the earlier one put back, only when the change can be tied to this copy
     (see copy_landed); when it can't, the newer clipboard is left alone, unread. The earlier clipboard goes
     back only while the clipboard still holds exactly the copy that was checked. `expect(text)` says what
-    this copy must look like (a link for the address bar); anything else is not ours.
+    is worth reading (a web link from the address bar); `own(text)` says what is still recognisably this
+    copy though not worth reading (any address, e.g. file:// or about:blank), so the earlier clipboard goes
+    back without reading it. Anything else is not ours.
     Wayland doesn't say which app put something on the clipboard, so a copy by another app that isn't marked
     private, lands within that second, in the same focused window, and looks like what was expected can't be
     told apart from ours. SECURITY.md says so."""
     types = clip_types(strict=True)
     saved = clip_save(types)
     before = clip_signature(types)
-    image_before = hashlib.sha256(saved[1]).hexdigest() if saved and saved[0].startswith("image/") else None
     sent, sig, got = False, None, b""
     try:
         for mods, key, delay in steps:
             send_shortcut(mods, key, win)                # raises before pressing anything when it can't
             sent = True
             time.sleep(delay)
-        sig = copy_landed(win, before, image_before, wait=1.0)   # a busy browser can take a moment
-        if sig:
-            got, sig = read_copy(mime, sig, expect)
+        landed = copy_landed(win, before, wait=1.0)      # a busy browser can take a moment
+        if landed:
+            got, sig = read_copy(mime, landed, expect, own)   # sig stays None until every check has passed
     except BaseException:
         if sent and sig is None:
             try:
-                sig = copy_landed(win, before, image_before, wait=0)
-                if sig:
-                    sig = read_copy(mime, sig, expect)[1]
+                landed = copy_landed(win, before, wait=0)
+                if landed:
+                    sig = read_copy(mime, landed, expect, own)[1]
             except Exception:
                 sig = None                               # can't tell what happened: leave the clipboard alone
         raise
@@ -754,7 +747,7 @@ def grab_via_clipboard(win, steps, mime=None, expect=None):
     return got.decode("utf-8", "ignore").strip()
 
 
-def copy_landed(win, before, image_before, wait):
+def copy_landed(win, before, wait):
     """The clipboard's signature once the keys' copy has landed, or None: nothing was copied, or the change
     can't be tied to this copy. It counts as ours only when the new clipboard isn't marked private (a password
     manager copying at the same moment), the window we pressed keys in still has focus, and the clipboard
@@ -773,7 +766,7 @@ def copy_landed(win, before, image_before, wait):
             if now is None:
                 return None
             sig = clip_signature(now)
-            if sig == before and not (image_before and image_digest(now) != image_before):
+            if sig == before:
                 return None
             break
         time.sleep(0.05)
@@ -785,7 +778,7 @@ def copy_landed(win, before, image_before, wait):
     return sig if clip_signature() == sig else None
 
 
-def read_copy(mime, sig, expect=None):
+def read_copy(mime, sig, expect=None, own=None):
     """(bytes, signature) of the copy that copy_landed tied to us, checked again after reading so a change in
     between is never read. Not the kind of copy asked for (no file list from a file manager, no link from the
     address bar), too large, unanswered, or changed while reading: (b"", None), and the clipboard is left
@@ -799,11 +792,12 @@ def read_copy(mime, sig, expect=None):
         got = sh_bytes("wl-paste", "--no-newline", "--type", mime or "text", strict=True)
     except (TooBig, NoAnswer):
         return b"", None
-    if expect and not expect(got.decode("utf-8", "ignore").strip()):
-        return b"", None
     after = clip_types(strict=True)
     if after is None or clip_signature(after) != sig or (PRIVATE_HINT in after and is_private(after)):
         return b"", None
+    text = got.decode("utf-8", "ignore").strip()
+    if expect and not expect(text):
+        return (b"", sig) if own and own(text) else (b"", None)   # ours but not worth reading: put back only
     return got, sig
 
 
@@ -819,17 +813,19 @@ def clipboard_sources():
         raise Fail("Nothing to read. Highlight text, or copy a link or file, then press Super+R.")
     if is_private(types):
         raise Fail("The clipboard is marked private (a password manager copied it), so it won't be read.")
+    files, text = [], ""
     try:
         if "text/uri-list" in types:
             files = uri_files(sh("wl-paste", "--type", "text/uri-list"))
-            if files:
-                return [("file", f) for f in files], f"{len(files)} copied file{'s' if len(files) > 1 else ''}"
-        text = sh("wl-paste", "--no-newline").strip() if has_text(types) else ""
+        if not files and has_text(types):
+            text = sh("wl-paste", "--no-newline").strip()
     except TooBig:
         raise Fail("The clipboard is too large to read aloud.") from None
     after = clip_types()
     if after != types or is_private(after):              # it changed while reading: never read the newer one
         raise Fail("The clipboard changed while Read to Me was looking at it. Press Super+R again.")
+    if files:
+        return [("file", f) for f in files], f"{len(files)} copied file{'s' if len(files) > 1 else ''}"
     if not text:
         raise Fail("The clipboard has nothing that can be read aloud.")
     kind, value = text_or_url(text)
@@ -857,6 +853,7 @@ def is_private_copy(text):
         secret = sh_bytes("wl-paste", "--no-newline", "--type", "text")
     except TooBig:
         return True                                      # can't compare it, so treat the text as private
+    secret = secret.replace(b"\r\n", b"\n").replace(b"\r", b"\n")   # as sh() hands back the highlight
     return hashlib.sha256(secret.strip()).digest() == hashlib.sha256(text.strip().encode()).digest()
 
 
@@ -996,7 +993,7 @@ def context_source(cfg):
                 return consumed([text_or_url(copied)])
             if is_browser(win):
                 url = grab_via_clipboard(win, [("CTRL", "L", 0.12), ("CTRL", "C", 0.12), ("", "Escape", 0.05)],
-                                         expect=lambda t: bool(URL.match(t)))
+                                         expect=lambda t: bool(URL.match(t)), own=ADDRESS.fullmatch)
                 if URL.match(url):
                     return consumed([("url", url)])
     except FocusChanged:

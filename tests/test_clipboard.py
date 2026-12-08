@@ -367,3 +367,48 @@ def test_a_press_that_copied_marks_the_copy_as_seen(ra, desk):
     d.focus_after_first_key = EDITOR
     ra.grab_via_clipboard(BROWSER, [("CTRL", "C", 0)])
     assert ra.consumed_time() > ra.time.time()
+
+
+# ---- re-review of 1.0.2
+
+def test_own_copy_of_a_non_web_address_still_puts_the_clipboard_back(ra, desk):
+    for addr in (b"file:///home/u/book.html", b"about:blank", b"chrome://settings"):
+        d = desk(window=BROWSER, selected=b"", url=addr)
+        d.clip = {"text/plain;charset=utf-8": b"what I copied earlier"}
+        ra.ARMED.unlink(missing_ok=True); ra.CONSUMED.write_text(str(ra.time.time()))
+        assert ra.context_source(ra.load_config()) == []          # nothing to read; offers the clipboard
+        assert d.text() == b"what I copied earlier", addr
+        assert "4 words" in d.notes[-1]
+
+
+def test_reader_error_after_landing_never_restores_unchecked(ra, desk, monkeypatch):
+    import pytest
+    d = desk(window=BROWSER, selected=b"words")
+    d.clip = {"text/plain;charset=utf-8": b"old"}
+    def broken(*a, **k):
+        raise OSError("reader died")
+    monkeypatch.setattr(ra, "read_copy", broken)
+    with pytest.raises(OSError):
+        ra.grab_via_clipboard(d.window, [("CTRL", "C", 0)])
+    assert d.text() == b"words"                                  # unchecked: left alone, not overwritten
+
+
+def test_crlf_secret_on_primary_still_counts_as_private(ra, desk):
+    d = desk(window=EDITOR)
+    d.clip = {"text/plain;charset=utf-8": b"line1\r\nline2", "x-kde-passwordManagerHint": b"secret"}
+    assert ra.is_private_copy("line1\nline2")
+
+
+def test_clipboard_that_changes_while_read_is_not_read(ra, desk, monkeypatch):
+    import pytest
+    d = desk()
+    d.clip = {"text/plain;charset=utf-8": b"first words"}
+    real = d.sh
+    def sh(*cmd, **kw):
+        out = real(*cmd, **kw)
+        if cmd[0] == "wl-paste" and "--list-types" not in cmd:
+            d.clip = dict(PASSWORD)                              # a password manager copies mid-read
+        return out
+    monkeypatch.setattr(ra, "sh", sh)
+    with pytest.raises(ra.Fail, match="changed"):
+        ra.clipboard_sources()

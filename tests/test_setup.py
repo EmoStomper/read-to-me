@@ -349,3 +349,9 @@ def test_curl_size_limit_gets_a_plain_message(setup, tmp_path, monkeypatch):
     fake_curl(tmp_path, monkeypatch, 'exit 63\n')
     with pytest.raises(SystemExit, match="larger than expected"):
         setup.download("https://example.invalid/m", tmp_path / "m.part", 100, setup.time.monotonic() + 30)
+
+
+def test_curl_time_limit_gets_a_plain_message(setup, tmp_path, monkeypatch):
+    fake_curl(tmp_path, monkeypatch, 'exit 28\n')
+    with pytest.raises(SystemExit, match="took too long"):
+        setup.download("https://example.invalid/m", tmp_path / "m.part", 100, setup.time.monotonic() + 30)
